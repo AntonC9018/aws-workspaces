@@ -153,8 +153,11 @@ def upgrade(provider: Provider, name: str) -> None:
     print(f"{name}: active template applied; workspace remains stopped")
 
 
-def renew(provider: Provider, machine: Instance, seconds: int, *, preserve: bool = True) -> None:
-    provider.assert_guard(instance_type=machine.tags.get("InstanceSize") or None)
+def renew(provider: Provider, machine: Instance, seconds: int, *, preserve: bool = True,
+          new_work: bool = True) -> None:
+    # Only new work is priced against spend caps; falling back to the idle lease must stay possible.
+    provider.assert_guard(instance_type=machine.tags.get("InstanceSize") or None,
+                          lease_seconds=seconds if new_work else None)
     deadline = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds + 60)
     if preserve:
         latest = provider.get_instance(machine.id)
@@ -303,7 +306,7 @@ def release_lease(provider: Provider, machine: Instance, *, owner: str) -> None:
     if isinstance(state, dict) and isinstance(state.get("remaining"), (int, float)):
         sync_cloud_lease_from_guest(provider, machine, float(state["remaining"]))
     else:
-        renew(provider, machine, DEFAULT_LEASE_SECONDS, preserve=True)
+        renew(provider, machine, DEFAULT_LEASE_SECONDS, preserve=True, new_work=False)
 
 
 @contextlib.contextmanager
@@ -1580,6 +1583,11 @@ def reconcile(settings: dict, providers: list[Provider] | None = None) -> None:
             except Exception as error:
                 print(f"warning: reconcile failed for {workspace['name']}: {error}", file=sys.stderr)
     finally:
+        for prov in active_providers:
+            try:
+                prov.enforce_spend_cap()
+            except Exception as error:
+                print(f"warning: spend-cap check failed for {prov.name}: {error}", file=sys.stderr)
         # Always run periodic lease-stop + stale-workspace auto-delete regardless of bridge errors.
         stamp = STATE / "last-gc.ts"
         now_ts = time.time()
@@ -1609,6 +1617,7 @@ def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ..
     gc_cmd.add_argument("--dry-run", action="store_true")
     gc_cmd.add_argument("--older-than-hours", type=int, default=None)
     gc_cmd.add_argument("--all", action="store_true")
+    sub.add_parser("usage", help="Month-to-date spend estimate (GCP)")
     images_cmd = sub.add_parser("images")
     images_cmd.add_argument("--all", action="store_true", help="List private images across all configured providers")
     images_cmd.add_argument("--json", action="store_true")
@@ -1736,6 +1745,9 @@ def main(default_provider: str = "aws", prog: str | None = None) -> int:
     if unavailable and args.action not in CLEANUP_ACTIONS:
         raise RuntimeError(f"{unavailable}; only {', '.join(sorted(CLEANUP_ACTIONS))} remain available")
     # Cloud-only or self-locking commands do not require local Coder or the global setup.lock.
+    if args.action == "usage":
+        print(provider.usage_report())
+        return 0
     if args.action == "images":
         providers = configured_providers(settings) if args.all else [provider]
         list_images_cmd(providers, as_json=args.json)

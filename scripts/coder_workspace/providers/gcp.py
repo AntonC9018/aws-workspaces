@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from typing import Callable
 
 from .base import Instance, Provider
+from .gcp_meter import SpendLedger, hourly_rate, projected_cost
 
 MACHINE_TYPES = {
     "e2-small": "2 vCPU (shared) / 2 GiB",
@@ -89,6 +92,9 @@ class GcpProvider(Provider):
         self.manager = settings["managed_by"]
         self.state_dir = state_dir or STATE_DIR
         self._runner = runner or gcloud
+        self.spend_cap = float(settings["gcp_spend_cap_usd"])
+        self.stopped_retention_hours = int(settings["delete_after_stopped_hours"])
+        self._clock = lambda: dt.datetime.now(dt.timezone.utc)
 
     def unavailable_reason(self) -> str | None:
         return None if self.project else "GCP workers are not configured (set gcp_project, then run coder-gcp setup)"
@@ -192,7 +198,8 @@ class GcpProvider(Provider):
     # Guard and template
 
     def assert_guard(self, *, instance_type: str | None = None, check_create: bool = False,
-                     check_quota: bool = True, disk_gb: int | None = None) -> None:
+                     check_quota: bool = True, disk_gb: int | None = None,
+                     lease_seconds: int | None = None) -> None:
         reason = self.unavailable_reason()
         if reason:
             raise RuntimeError(reason)
@@ -205,6 +212,66 @@ class GcpProvider(Provider):
             raise RuntimeError(f"GCP disk must be {MIN_DISK_GB}-{MAX_DISK_GB} GiB")
         if check_create and not infra.get("budget"):
             raise RuntimeError("GCP budget alert is missing; rerun coder-gcp setup")
+        self._assert_spend(instance_type, check_create=check_create, disk_gb=disk_gb, lease_seconds=lease_seconds)
+
+    # Spend meter
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.state_dir / "gcp-spend.json"
+
+    def refresh_spend(self, *, force: bool = False) -> SpendLedger:
+        """Fold the current instances and images into the ledger (at most once a minute unless forced)."""
+        ledger = SpendLedger(self.ledger_path)
+        now = self._clock()
+        if force or not ledger.is_fresh(now):
+            query = f"--filter=labels.managed_by={label_value(self.manager)}"
+            instances = self.gcloud("compute", "instances", "list", f"--zones={self.zone}", query) or []
+            images = self.gcloud("compute", "images", "list", "--no-standard-images", query) or []
+            ledger.observe(instances, images, now)
+            ledger.save()
+        return ledger
+
+    def _assert_spend(self, instance_type: str | None, *, check_create: bool, disk_gb: int | None,
+                      lease_seconds: int | None) -> None:
+        planning = check_create or lease_seconds is not None
+        spent = self.refresh_spend(force=planning).month_to_date(self._clock())
+        hint = "raise gcp_spend_cap_usd only if the credit still covers it"
+        if spent >= self.spend_cap:
+            raise RuntimeError(f"GCP spend cap reached: month-to-date estimate ${spent:.2f} >= "
+                               f"gcp_spend_cap_usd ${self.spend_cap:.2f} ({hint})")
+        if not planning:
+            return
+        run_hours = max(1.0, (lease_seconds or 0) / 3600)
+        # A new disk is billed while running and while stopped until automatic deletion.
+        disk_hours = run_hours + self.stopped_retention_hours if disk_gb else 0
+        projected = projected_cost(instance_type or "", run_hours=run_hours, disk_gb=disk_gb or 0, disk_hours=disk_hours)
+        if spent + projected > self.spend_cap:
+            raise RuntimeError(f"GCP spend cap: month-to-date estimate ${spent:.2f} + projected ${projected:.2f} "
+                               f"exceeds gcp_spend_cap_usd ${self.spend_cap:.2f} ({hint})")
+
+    def enforce_spend_cap(self) -> None:
+        if self.unavailable_reason() or not self.infra_path.exists():
+            return
+        spent = self.refresh_spend().month_to_date(self._clock())
+        if spent < self.spend_cap:
+            return
+        for machine in self.list_instances():
+            if machine.state in ("starting", "running"):
+                print(f"warning: stopping GCP workspace {machine.name or machine.id}: month-to-date estimate "
+                      f"${spent:.2f} reached gcp_spend_cap_usd ${self.spend_cap:.2f}", file=sys.stderr)
+                self.stop_instance(machine)
+
+    def usage_report(self) -> str:
+        now = self._clock()
+        ledger = self.refresh_spend(force=True)
+        rows = sorted(ledger.breakdown(now).items(), key=lambda item: -item[1])
+        lines = [f"{name:40} ${cost:7.2f}" for name, cost in rows]
+        lines.append(f"{'Month-to-date estimate (list prices)':40} ${sum(c for _, c in rows):7.2f}")
+        lines.append(f"{'gcp_spend_cap_usd':40} ${self.spend_cap:7.2f}")
+        lines.append(f"Running cost per hour: e2-small ${hourly_rate('e2-small'):.4f} ... "
+                     f"e2-standard-8 ${hourly_rate('e2-standard-8'):.4f} (incl. external IPv4)")
+        return "\n".join(lines)
 
     def publish_variables(self, *, ssh_public_key: str, ssh_cidr: str,
                           agent_name: str, agent_email: str) -> dict[str, str]:

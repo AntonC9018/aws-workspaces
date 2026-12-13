@@ -55,6 +55,7 @@ class SettingsTests(unittest.TestCase):
             {"gcp_zone": "us-central1-a"},
             {"gcp_image": "ubuntu-2404"},
             {"gcp_budget_usd": "0"},
+            {"gcp_spend_cap_usd": "-1"},
             {"gcp_max_run_hours": "0"},
             {"gcp_max_run_hours": "500"},
             {"unknown": "value"},

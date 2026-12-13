@@ -66,6 +66,18 @@ creates a project budget of `gcp_budget_usd` that alerts billing admins at 50/90
 budget only alerts; it does not stop spending. Setup refuses to continue if the budget cannot be
 created.
 
+Budget alerts and billing reports lag actual usage by hours (Google does not guarantee a bound), so
+the controller also meters spend itself and refuses new work past `gcp_spend_cap_usd` (default `8`,
+below the $10 credit to leave room for estimate error); see `coder-gcp usage` and
+[Lifecycle and limits](architecture.md). The meter only sees resources the controller manages.
+
+A billing account still on the $300 Free Trial cannot be charged until you upgrade it; when the
+trial credit runs out or expires, Google stops its resources instead. After upgrading, nothing
+on Google's side caps charges by default. An optional backstop is Google's documented
+[disable billing with notifications](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications)
+setup (budget → Pub/Sub → Cloud Run function), done by hand in the dedicated project; disabling
+billing shuts down everything in that project.
+
 ## Oracle Cloud (OCI)
 
 OCI is disabled by default (`oci_enabled: "false"`). While disabled, `coder-oci` only runs

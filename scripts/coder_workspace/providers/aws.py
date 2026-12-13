@@ -280,7 +280,8 @@ class AwsProvider(Provider):
         self.deploy_guard()
 
     def assert_guard(self, *, instance_type: str | None = None, check_create: bool = False,
-                     check_quota: bool = True, disk_gb: int | None = None) -> None:
+                     check_quota: bool = True, disk_gb: int | None = None,
+                     lease_seconds: int | None = None) -> None:
         lockdown = lockdown_path()
         if lockdown.exists():
             raise RuntimeError(f"AWS account is in aws-guard lockdown ({lockdown}); unlock before running or renewing workers")

@@ -383,7 +383,8 @@ class OciProvider(Provider):
                 )
 
     def assert_guard(self, *, instance_type: str | None = None, check_create: bool = False,
-                     check_quota: bool = True, disk_gb: int | None = None) -> None:
+                     check_quota: bool = True, disk_gb: int | None = None,
+                     lease_seconds: int | None = None) -> None:
         reason = self.unavailable_reason()
         if reason:
             raise RuntimeError(reason)

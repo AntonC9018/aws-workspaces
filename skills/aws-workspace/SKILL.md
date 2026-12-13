@@ -17,6 +17,7 @@ up, and run `nix run <dir>#coder-aws --` (`#coder-gcp`). If local Coder refuses 
   `m7i-flex.xlarge` (4v/16G).
 - GCP (`x86_64`, `--disk-gb` 30–100, default 30): `e2-small` (2v/2G, default), `e2-medium`
   (2v/4G), `e2-standard-2` (2v/8G), `e2-standard-4` (4v/16G), `e2-standard-8` (8v/32G).
+  `coder-gcp usage` shows spend; past `gcp_spend_cap_usd` it refuses work (ask before raising it).
 
 ## Lifecycle and rules
 

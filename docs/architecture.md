@@ -58,6 +58,15 @@ shutdown deadline in place.
   Engine stop any VM that runs that long since its last start. A project budget alerts at
   50/90/100% of `gcp_budget_usd` gross cost, and `create` refuses to run if setup has not recorded
   the budget.
+- **GCP spend meter:** Google's billing data lags by hours, so the controller keeps its own
+  conservative estimate in `gcp-spend.json`: run intervals from GCE's `lastStartTimestamp` /
+  `lastStopTimestamp` (so starts the laptop missed still count), boot-disk lifetime and custom image
+  storage, priced at rounded-up europe-west1 list prices in `providers/gcp_meter.py` with partial
+  hours rounded up. `create`, `resume`, `bake-image`, `run`, `hold` and `extend` refuse when the
+  month-to-date estimate plus the requested size for its timeout (and a new disk's 24h stopped
+  retention) would exceed `gcp_spend_cap_usd` (default `8`). Once the estimate reaches the cap,
+  `reconcile` stops every running GCP worker and further leases are refused.
+  `coder-gcp usage` prints the breakdown.
 
 ## Sizes
 

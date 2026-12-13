@@ -74,8 +74,15 @@ class Provider:
         raise NotImplementedError
 
     def assert_guard(self, *, instance_type: str | None = None, check_create: bool = False,
-                     check_quota: bool = True, disk_gb: int | None = None) -> None:
+                     check_quota: bool = True, disk_gb: int | None = None,
+                     lease_seconds: int | None = None) -> None:
         raise NotImplementedError
+
+    def enforce_spend_cap(self) -> None:
+        """Stop running workers once a locally metered spend cap is reached (no-op without a meter)."""
+
+    def usage_report(self) -> str:
+        raise RuntimeError(f"usage is not metered for {self.name}")
 
     def publish_variables(self, *, ssh_public_key: str, ssh_cidr: str,
                           agent_name: str, agent_email: str) -> dict[str, str]:
