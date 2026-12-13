@@ -7,10 +7,12 @@
       forSystems = f: nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: f (import nixpkgs {
         inherit system;
         config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "terraform";
+        overlays = [ (final: prev: { coder = final.callPackage ./pkgs/coder.nix { inherit (prev) coder; }; }) ];
       }));
     in {
       packages = forSystems (pkgs: rec {
         default = coder-aws;
+        inherit (pkgs) coder;
         coder-aws = pkgs.callPackage ./pkgs/coder-aws.nix { };
         coder-oci = pkgs.callPackage ./pkgs/coder-oci.nix { };
         coder-gcp = pkgs.callPackage ./pkgs/coder-gcp.nix { };
