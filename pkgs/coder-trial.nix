@@ -101,7 +101,7 @@ let
   '';
   reconcileUnit = writeTextDir "lib/systemd/user/coder-reconcile.service" ''
     [Unit]
-    Description=Reconcile Coder AWS and OCI workspace bridges, leases, and stale cleanup
+    Description=Reconcile Coder workspace bridges, leases, and stale cleanup
     After=coder-trial.service
     PartOf=coder-trial.service
     [Service]

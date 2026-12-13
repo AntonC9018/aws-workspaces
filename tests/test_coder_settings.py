@@ -19,6 +19,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(value["delete_after_stopped_hours"], "24")
         self.assertEqual(value["oci_region"], "eu-turin-1")
         self.assertEqual(value["oci_enabled"], "false")
+        self.assertEqual(value["gcp_project"], "")
+        self.assertEqual(value["gcp_zone"], "europe-west1-b")
 
     def test_existing_deployment_names_and_urls_can_be_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -49,6 +51,12 @@ class SettingsTests(unittest.TestCase):
             {"oci_trial_spend_limit_usd": "-5"},
             {"oci_subnet_id": "not-an-ocid"},
             {"oci_enabled": "yes"},
+            {"gcp_project": "Bad_Project"},
+            {"gcp_zone": "us-central1-a"},
+            {"gcp_image": "ubuntu-2404"},
+            {"gcp_budget_usd": "0"},
+            {"gcp_max_run_hours": "0"},
+            {"gcp_max_run_hours": "500"},
             {"unknown": "value"},
         )
         for value in bad_values:
