@@ -521,6 +521,21 @@ class ControllerTests(unittest.TestCase):
                 controller.main(default_provider="oci", prog="coder-oci")
         self.assertEqual(call_order, ["acquire", "extend", "release"])
 
+    def test_disabled_oci_allows_only_cleanup_actions(self):
+        from coder_workspace.providers import OciProvider
+        settings = self.settings | {"oci_enabled": "false"}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(controller, "STATE", Path(directory)), \
+                patch.object(controller, "load_settings", return_value=settings), \
+                patch.object(controller, "list_workspaces") as list_mock:
+            for argv in (["create", "smoke"], ["resume", "smoke"], ["setup"], ["run", "smoke", "--", "true"]):
+                with self.subTest(argv=argv), patch("sys.argv", ["coder-oci"] + argv):
+                    with self.assertRaisesRegex(RuntimeError, "OCI workers are disabled"):
+                        controller.main(default_provider="oci", prog="coder-oci")
+            with patch("sys.argv", ["coder-oci", "list"]):
+                self.assertEqual(controller.main(default_provider="oci", prog="coder-oci"), 0)
+        self.assertIsInstance(list_mock.call_args.args[0][0], OciProvider)
+
     def test_reconcile_stops_bridge_when_guard_stops_instance(self):
         from coder_workspace.providers import Provider
         prov = Mock(spec=Provider)

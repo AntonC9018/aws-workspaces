@@ -26,11 +26,15 @@ import uuid
 
 from coder_workspace import images as image_specs
 from coder_workspace.providers import AwsProvider, Instance, OciProvider, Provider
+from coder_workspace.providers import oci as oci_provider
 from coder_workspace.settings import load as load_settings
 
 STATE = Path.home() / ".local/state/coder-workspaces"
 CONFIG = Path.home() / ".config/coderv2"
 GC_INTERVAL_SECONDS = 300
+# Read-only and teardown actions stay available for a disabled OCI provider so leftovers can be removed.
+OCI_CLEANUP_ACTIONS = frozenset({"list", "status", "links", "stop", "keep", "delete", "gc",
+                                 "images", "delete-image", "teardown-network"})
 
 
 def run(args, **kwargs):
@@ -1731,6 +1735,8 @@ def main(default_provider: str = "aws", prog: str | None = None) -> int:
         return 0
 
     provider = make_provider(args.provider, settings, bootstrap=args.action in ("setup", "configure-auth"))
+    if isinstance(provider, OciProvider) and not provider.enabled and args.action not in OCI_CLEANUP_ACTIONS:
+        raise RuntimeError(oci_provider.DISABLED_MESSAGE)
     # Cloud-only or self-locking commands do not require local Coder or the global setup.lock.
     if args.action == "images":
         providers = configured_providers(settings) if args.all else [provider]

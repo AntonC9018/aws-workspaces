@@ -45,6 +45,11 @@ letting an agent provision machines.
 
 ## Oracle Cloud (OCI)
 
+OCI is disabled by default (`oci_enabled: "false"`). While disabled, `coder-oci` only runs
+`list`, `status`, `links`, `stop`, `keep`, `delete`, `gc`, `images`, `delete-image`, and
+`teardown-network`, and `reconcile` stops any OCI worker started from the dashboard. Set
+`oci_enabled` to `"true"` to use the steps below.
+
 `coder-oci` uses `~/.oci/config` (default profile `AWS_INFRA`, region `eu-turin-1`). Run
 `coder-oci setup` once to create:
 

@@ -3,7 +3,8 @@
 Offload builds and agent jobs from your PC to AWS EC2 or Oracle Cloud (OCI) while burning free
 cloud credits safely. Coder provides the dashboard. Jobs run with finite deadlines, idle machines
 stop after five minutes even if your PC is off, and stopped workspaces auto-delete after 24 hours
-unless kept explicitly.
+unless kept explicitly. OCI is disabled unless `oci_enabled` is `"true"`; while disabled,
+`coder-oci` only lists and cleans up existing resources.
 
 ## Usage
 

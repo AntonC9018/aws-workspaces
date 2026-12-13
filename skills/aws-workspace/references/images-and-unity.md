@@ -7,13 +7,13 @@ private image (`images` / `create --image`) or suggest adding `.coder-images/<na
 baking it with `bake-image --spec`.
 
 ```sh
-coder-oci images --all
-coder-oci bake-image --spec .coder-images/unity-6000.json
-coder-oci create NAME --image PROJECT-NAME --instance-type SIZE --disk-gb 80
-coder-oci delete-image PROJECT-NAME
+coder-aws images --all
+coder-aws bake-image --spec .coder-images/unity-6000.json
+coder-aws create NAME --image PROJECT-NAME --instance-type SIZE --disk-gb 80
+coder-aws delete-image PROJECT-NAME
 ```
 
-Same on `coder-aws` (`amd64` only). Specs take `version: 1`, optional `name` (auto-scoped
+Workers are `amd64` only. Specs take `version: 1`, optional `name` (auto-scoped
 `<project>-<name>`, multiple images per project), `arch` (`amd64`/`arm64`), `disk_gb`, `packages`,
 `setup_script`, and `commands`. Never bake source checkouts or credentials. `create --image`
 requires matching architecture and `--disk-gb` >= image `disk_gb` (auto-defaults to image size if
@@ -23,10 +23,10 @@ omitted). `bake-image` skips matching hashes and deletes superseded images autom
 
 On workers with `/usr/local/bin/unity` (Unity CLI v1.0.1):
 
-- `coder-oci authorize-unity NAME` activates Personal using cached local auth
+- `coder-aws authorize-unity NAME` activates Personal using cached local auth
   (`~/.local/state/coder-workspaces/unity/auth-bundle.tar`); pass `--login` on first use to print
   the browser sign-in URL and cache auth locally.
-- `coder-oci authorize-unity NAME --return` returns returnable seats and clears worker Unity state
+- `coder-aws authorize-unity NAME --return` returns returnable seats and clears worker Unity state
   before stopping/deleting. Free Personal seats cannot be returned remotely, so `--return` confirms
   only Personal entitlements remain before wiping worker auth files; other return failures raise and
   keep worker files for retry.
@@ -45,4 +45,4 @@ Image requirements and pitfalls:
   `sqlite3.backup()` into `auth-bundle.tar` and refreshes the bundle after replay, allowing
   cross-worker replay until Unity's OAuth refresh token expires. Manual `unity` CLI auth commands in
   user jobs need `UNITY_INSECURE_STORAGE=1 UNITY_NO_AUTH_BROKER=1` to read the replayed session.
-- `coder-oci run` starts in `~/projects`; pass `--project NAME` to start in the synced checkout.
+- `coder-aws run` starts in `~/projects`; pass `--project NAME` to start in the synced checkout.

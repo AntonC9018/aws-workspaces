@@ -59,6 +59,8 @@ OCI_SHAPES = {
 }
 BOOT_VOLUME_GB = 50
 STATE_DIR = Path.home() / ".local/state/coder-workspaces"
+DISABLED_MESSAGE = ("OCI workers are disabled (oci_enabled=false); only list, status, links, stop, keep, "
+                    "delete, gc, images, delete-image and teardown-network remain available for cleanup")
 
 
 def _normalize_state(raw_state: str) -> str:
@@ -82,6 +84,7 @@ class OciProvider(Provider):
 
     def __init__(self, settings: dict, *, state_dir: Path | None = None, clients: dict | None = None):
         self.settings = settings
+        self.enabled = settings.get("oci_enabled") == "true"
         self.profile = settings["oci_profile"]
         self.region = settings["oci_region"]
         self.manager = settings["managed_by"]
@@ -379,6 +382,8 @@ class OciProvider(Provider):
 
     def assert_guard(self, *, instance_type: str | None = None, check_create: bool = False,
                      check_quota: bool = True, disk_gb: int | None = None) -> None:
+        if not self.enabled:
+            raise RuntimeError(DISABLED_MESSAGE)
         infra = self.load_infra()
         if not instance_type:
             if check_create:

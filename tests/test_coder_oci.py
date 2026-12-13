@@ -13,7 +13,14 @@ from coder_workspace.settings import load as load_settings
 
 class OciProviderTests(unittest.TestCase):
     def setUp(self):
-        self.settings = load_settings(Path("/nonexistent/coder-test/config.json"))
+        self.settings = load_settings(Path("/nonexistent/coder-test/config.json")) | {"oci_enabled": "true"}
+
+    def test_disabled_provider_refuses_every_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prov = self._make_provider(directory, {"oci_enabled": "false"})
+            for size in ("a1-2c-12g", "e5-2c-8g"):
+                with self.subTest(size=size), self.assertRaisesRegex(RuntimeError, "disabled"):
+                    prov.assert_guard(instance_type=size)
 
     def _make_provider(self, directory, overrides=None, clients=None):
         state = Path(directory)

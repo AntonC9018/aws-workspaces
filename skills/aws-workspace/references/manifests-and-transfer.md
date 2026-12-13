@@ -17,7 +17,7 @@
 ## Binary transfer over SSH
 
 `coder ssh` uses a PTY that corrupts raw bytes (`\n` -> `\r\n`). Use `fetch` artifacts, `scp`, or
-`coder ssh` (not `coder-oci ssh`):
+plain `coder ssh`:
 
 ```sh
 coder ssh NAME -- 'base64 /path/to/file' | tr -d '\r' | base64 -d > file
@@ -26,7 +26,7 @@ coder ssh NAME -- 'base64 /path/to/file' | tr -d '\r' | base64 -d > file
 ## GitHub authorization and push
 
 - Keep GitHub keys local. Grant 1h single-repo HTTPS access via
-  `coder-aws authorize NAME --repo OWNER/REPO` (or `coder-oci`; add `--write` only when asked to
+  `coder-aws authorize NAME --repo OWNER/REPO` (add `--write` only when asked to
   push).
 - Snapshots lack `origin`; add the HTTPS remote via `coder ssh` and push only on explicit request.
   Keep `Generated-by:` trailers per policy.

@@ -18,6 +18,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(value["github_owner"], "")
         self.assertEqual(value["delete_after_stopped_hours"], "24")
         self.assertEqual(value["oci_region"], "eu-turin-1")
+        self.assertEqual(value["oci_enabled"], "false")
 
     def test_existing_deployment_names_and_urls_can_be_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -47,6 +48,7 @@ class SettingsTests(unittest.TestCase):
             {"oci_trial_expires": "not-a-date"},
             {"oci_trial_spend_limit_usd": "-5"},
             {"oci_subnet_id": "not-an-ocid"},
+            {"oci_enabled": "yes"},
             {"unknown": "value"},
         )
         for value in bad_values:

@@ -19,6 +19,7 @@ DEFAULTS = {
     "github_owner": "",
     "github_app_name": "AWS Workspaces",
     "delete_after_stopped_hours": "24",
+    "oci_enabled": "false",
     "oci_profile": "AWS_INFRA",
     "oci_region": "eu-turin-1",
     "oci_compartment_name": "coder-workspaces",
@@ -48,6 +49,8 @@ def load(path=None):
     for key in ("managed_by", "guard_name", "iam_user", "oci_compartment_name"):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", settings[key]):
             raise ValueError(f"Invalid {key}")
+    if settings["oci_enabled"] not in ("true", "false"):
+        raise ValueError("oci_enabled must be true or false")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", settings["oci_profile"]):
         raise ValueError("Invalid oci_profile")
     if not re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-[0-9]+", settings["region"]):

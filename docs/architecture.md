@@ -32,7 +32,8 @@ shutdown deadline in place.
 - **AWS stop guard:** EventBridge invokes `stop_guard.py` Lambda every minute to stop owned
   running instances whose `LeaseExpiresAt` tag is missing, invalid, or expired. `create` and
   `resume` also fail closed if `aws-guard` (`~/.local/state/aws-guard/lockdown.json`) is active.
-- **OCI safeguards:** `coder-oci` isolates all workers in the `coder-workspaces` compartment and
+- **OCI safeguards:** unless `oci_enabled` is `"true"`, every OCI guard check fails, so only
+  cleanup commands run and `reconcile` stops running OCI workers. When enabled, `coder-oci` isolates all workers in the `coder-workspaces` compartment and
   shares one VCN/IGW/subnet (Free Trial allows one Internet Gateway). Before creating or resuming
   paid shapes (`e5-*`, `a1-4c-24g`), it checks:
   1. `oci_trial_expires` (default `2026-12-04`, one day before the 30-day trial ends),
