@@ -28,15 +28,7 @@ DEFAULTS = {
     "oci_trial_expires": "2026-12-04",
     "oci_trial_spend_limit_usd": "250",
     "oci_subnet_id": "",
-    "gcp_project": "",
-    "gcp_region": "europe-west1",
-    "gcp_zone": "europe-west1-b",
-    "gcp_image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
-    "gcp_budget_usd": "10",
-    "gcp_max_run_hours": "12",
 }
-GCP_PROJECT_RE = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
-GCP_IMAGE_RE = r"projects/" + GCP_PROJECT_RE + r"/global/images/(?:family/)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 
 
 def load(path=None):
@@ -85,21 +77,6 @@ def load(path=None):
                 raise ValueError
         except ValueError as error:
             raise ValueError("oci_trial_spend_limit_usd must be a positive number or empty") from error
-    if settings["gcp_project"] and not re.fullmatch(GCP_PROJECT_RE, settings["gcp_project"]):
-        raise ValueError("Invalid gcp_project")
-    if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", settings["gcp_region"]):
-        raise ValueError("Invalid gcp_region")
-    if not re.fullmatch(re.escape(settings["gcp_region"]) + r"-[a-z]", settings["gcp_zone"]):
-        raise ValueError("gcp_zone must be a zone of gcp_region, for example europe-west1-b")
-    if not re.fullmatch(GCP_IMAGE_RE, settings["gcp_image"]):
-        raise ValueError("gcp_image must be projects/PROJECT/global/images/[family/]NAME")
-    try:
-        if float(settings["gcp_budget_usd"]) <= 0:
-            raise ValueError
-    except ValueError as error:
-        raise ValueError("gcp_budget_usd must be a positive number") from error
-    if not re.fullmatch(r"[0-9]{1,3}", settings["gcp_max_run_hours"]) or not 1 <= int(settings["gcp_max_run_hours"]) <= 168:
-        raise ValueError("gcp_max_run_hours must be 1–168")
     for key in ("coder_url", "thread_base_url"):
         value = settings[key]
         if key == "thread_base_url" and not value:

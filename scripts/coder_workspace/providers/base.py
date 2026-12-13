@@ -45,7 +45,7 @@ class Instance:
 
 
 class Provider:
-    """Interface implemented by the cloud backends."""
+    """Interface implemented by AWS and OCI cloud backends."""
     name: str
     template_name: str
     display_name: str
@@ -54,21 +54,6 @@ class Provider:
     instance_types: tuple[str, ...]
     filter_hint: str
     template_env_var: str
-    min_disk_gb: int = 30
-
-    @classmethod
-    def from_settings(cls, settings: dict, *, state_dir, bootstrap: bool = False) -> "Provider":
-        return cls(settings, state_dir=state_dir)
-
-    def unavailable_reason(self) -> str | None:
-        """Why this backend may not provision or renew workers; None when it is usable."""
-        return None
-
-    def configure_auth(self) -> None:
-        raise RuntimeError(f"configure-auth does not apply to {self.name}")
-
-    def teardown_network(self) -> None:
-        raise RuntimeError(f"teardown-network does not apply to {self.name}")
 
     def setup(self, *, bootstrap: bool = False) -> None:
         raise NotImplementedError

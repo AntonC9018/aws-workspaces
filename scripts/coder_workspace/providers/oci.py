@@ -59,6 +59,8 @@ OCI_SHAPES = {
 }
 BOOT_VOLUME_GB = 50
 STATE_DIR = Path.home() / ".local/state/coder-workspaces"
+DISABLED_MESSAGE = ("OCI workers are disabled (oci_enabled=false); only list, status, links, stop, keep, "
+                    "delete, gc, images, delete-image and teardown-network remain available for cleanup")
 
 
 def _normalize_state(raw_state: str) -> str:
@@ -79,7 +81,6 @@ class OciProvider(Provider):
     default_instance_type = "a1-2c-12g"
     instance_types = tuple(OCI_SHAPES.keys())
     template_env_var = "CODER_OCI_TEMPLATE"
-    min_disk_gb = BOOT_VOLUME_GB
 
     def __init__(self, settings: dict, *, state_dir: Path | None = None, clients: dict | None = None):
         self.settings = settings
@@ -91,9 +92,6 @@ class OciProvider(Provider):
         self.state_dir = state_dir or STATE_DIR
         self._config = None
         self._clients = clients or {}
-
-    def unavailable_reason(self) -> str | None:
-        return None if self.enabled else "OCI workers are disabled (oci_enabled=false)"
 
     @property
     def filter_hint(self) -> str:
@@ -384,9 +382,8 @@ class OciProvider(Provider):
 
     def assert_guard(self, *, instance_type: str | None = None, check_create: bool = False,
                      check_quota: bool = True, disk_gb: int | None = None) -> None:
-        reason = self.unavailable_reason()
-        if reason:
-            raise RuntimeError(reason)
+        if not self.enabled:
+            raise RuntimeError(DISABLED_MESSAGE)
         infra = self.load_infra()
         if not instance_type:
             if check_create:
