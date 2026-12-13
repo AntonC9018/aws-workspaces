@@ -116,6 +116,10 @@ class AwsProvider(Provider):
     filter_hint = "AWS filter: tag:CreatedVia=Coder; Coder filter: template:aws-private"
     template_env_var = "CODER_AWS_TEMPLATE"
 
+    @classmethod
+    def from_settings(cls, settings: dict, *, state_dir=None, bootstrap: bool = False) -> "AwsProvider":
+        return cls(settings, bootstrap=bootstrap)
+
     def __init__(self, settings: dict, *, session=None, bootstrap: bool = False):
         self.settings = settings
         self.region = settings["region"]
@@ -371,7 +375,7 @@ class AwsProvider(Provider):
 
     def default_builder_type(self, arch: str) -> str:
         if arch != "amd64":
-            raise RuntimeError("AWS template supports amd64 images only (use coder-oci for arm64)")
+            raise RuntimeError("AWS template supports amd64 images only")
         return "m7i-flex.xlarge"
 
     def base_image_id(self, arch: str) -> str:

@@ -473,6 +473,7 @@ class ControllerTests(unittest.TestCase):
         import subprocess
         prov = Mock()
         prov.name = "oci"
+        prov.unavailable_reason.return_value = None
         machine = inst(state="running", provider="oci")
         prov.find_instance.return_value = machine
         for check_effect, should_release in (
@@ -503,6 +504,7 @@ class ControllerTests(unittest.TestCase):
     def test_extend_acquires_lease_first_and_releases_if_job_already_finished(self):
         prov = Mock()
         prov.name = "oci"
+        prov.unavailable_reason.return_value = None
         machine = inst(state="running", provider="oci")
         prov.find_instance.return_value = machine
         call_order = []
