@@ -1,4 +1,4 @@
-{ writeShellApplication, runCommand, python3, awscli2, google-cloud-sdk, coder, openssh, rsync, systemd, git, openssl, libnotify
+{ writeShellApplication, runCommand, python3, awscli2, coder, openssh, rsync, systemd, git, openssl, libnotify
 , name ? "coder-aws"
 , entrypoint ? "coder-aws.py"
 }:
@@ -18,15 +18,13 @@ let
   '';
   awsTemplate = mkTemplate "coder-aws-template" ../templates/coder-aws;
   ociTemplate = mkTemplate "coder-oci-template" ../templates/coder-oci;
-  gcpTemplate = mkTemplate "coder-gcp-template" ../templates/coder-gcp;
 in
 writeShellApplication {
   inherit name;
-  runtimeInputs = [ awscli2 google-cloud-sdk coder openssh rsync systemd git openssl libnotify ];
+  runtimeInputs = [ awscli2 coder openssh rsync systemd git openssl libnotify ];
   text = ''
     export CODER_AWS_TEMPLATE=${awsTemplate}
     export CODER_OCI_TEMPLATE=${ociTemplate}
-    export CODER_GCP_TEMPLATE=${gcpTemplate}
     export CODER_AWS_GUARD=${../assets/coder/stop_guard.py}
     export CODER_AWS_GITHUB_LIB=${../scripts/coder_workspace/github_app.py}
     export CODER_AWS_GITHUB_HELPER=${../assets/coder/github_credential.py}
