@@ -1,19 +1,22 @@
 ---
 name: aws-workspace
-description: Offload builds and commands to Coder-managed AWS workers with bounded jobs, persistent disks, explicit source/result transfer, and cleanup.
+description: Offload builds and commands to Coder-managed AWS or Google Cloud workers with bounded jobs, persistent disks, explicit source/result transfer, and cleanup.
 ---
 
-# Cloud workspaces (`coder-aws`)
+# Cloud workspaces (`coder-aws` / `coder-gcp`)
 
-Use `coder-aws`; OCI (`coder-oci`) is disabled and only lists or deletes leftovers. If not on
-PATH, `realpath` this skill dir, go two dirs up, and run `nix run <dir>#coder-aws --`. If local
-Coder refuses connection, run `coder-trial start`.
+Default to `coder-aws`; use `coder-gcp` (same commands) only when asked. OCI (`coder-oci`) is
+disabled and only lists or deletes leftovers. If not on PATH, `realpath` this skill dir, go two dirs
+up, and run `nix run <dir>#coder-aws --` (`#coder-gcp`). If local Coder refuses connection, run
+`coder-trial start`.
 
 ## Sizes (smallest RAM-fitting; never expose publicly)
 
-- `x86_64`, `--disk-gb` 30–100 (default 30): `t3.small` (2v/2G, default),
+- AWS (`x86_64`, `--disk-gb` 30–100, default 30): `t3.small` (2v/2G, default),
   `c7i-flex.large` (2v/4G), `m7i-flex.large` (2v/8G), `c7i-flex.xlarge` (4v/8G),
   `m7i-flex.xlarge` (4v/16G).
+- GCP (`x86_64`, `--disk-gb` 30–100, default 30): `e2-small` (2v/2G, default), `e2-medium`
+  (2v/4G), `e2-standard-2` (2v/8G), `e2-standard-4` (4v/16G), `e2-standard-8` (8v/32G).
 
 ## Lifecycle and rules
 
@@ -35,7 +38,7 @@ Also: `status`, `wait`, `logs`, `extend`, `hold`, `stop`, `resume`, `connect`,
   takes no `--timeout` (follow with `hold`). SSH/editors do not renew leases.
 - T3 tasks: pass `--thread-id` from `t3_thread_configure` (never `CODEX_THREAD_ID`); include
   printed Coder link in reply; never use PR-linking tools; never overwrite a reused worker's thread.
-- Keep AWS/GitHub/Unity keys local.
+- Keep AWS/GCP/GitHub/Unity keys local.
 
 ## References (load only when needed)
 

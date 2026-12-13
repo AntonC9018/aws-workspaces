@@ -1,7 +1,7 @@
 # Setup
 
-The Nix flake supplies `coder-trial`, `coder-aws`, and `coder-oci`. `nix develop` supplies test
-and development tools. Run the commands from the checkout, or install those
+The Nix flake supplies `coder-trial`, `coder-aws`, `coder-gcp`, and `coder-oci`. `nix develop`
+supplies test and development tools. Run the commands from the checkout, or install those
 packages with Home Manager.
 
 ## Controller
@@ -42,6 +42,29 @@ For NixOS or Home Manager, import this flake's `homeModules.default`:
 This installs the commands, settings and agent skill. Other setups can link
 `skills/aws-workspace` into their agent's skills directory. Read the skill before
 letting an agent provision machines.
+
+## Google Cloud (GCP)
+
+`coder-gcp` is meant for the monthly Google Cloud credit included with Google AI Pro and Ultra. It
+stays unavailable until `gcp_project` is set. One-time steps:
+
+1. Claim the credit on the
+   [Google Developer Program benefits page](https://developers.google.com/profile/benefits) and note
+   the billing account it is attached to.
+2. Create a dedicated project (for example `coder-workspaces-<suffix>`) and link it to that billing
+   account. Use nothing else in the project: deletion and budget alerts are scoped to it.
+3. `gcloud auth login` (the controller's gcloud calls) and
+   `gcloud auth application-default login` followed by
+   `gcloud auth application-default set-quota-project PROJECT` (Terraform in the Coder server).
+4. Set `gcp_project` (and optionally `gcp_region`, `gcp_zone`, `gcp_budget_usd`,
+   `gcp_max_run_hours`) in `config.json`, then run `coder-gcp setup`.
+
+Setup enables the Compute, Cloud Billing, and Budgets APIs, creates the `coder-workspaces` VPC with
+one subnet (egress only; each workspace gets its own TCP/22 rule for the controller address),
+creates a project budget of `gcp_budget_usd` that alerts billing admins at 50/90/100% of gross cost
+(before credits, so it tracks how much of the credit is used), and publishes `gcp-private`. The
+budget only alerts; it does not stop spending. Setup refuses to continue if the budget cannot be
+created.
 
 ## Oracle Cloud (OCI)
 
