@@ -1,16 +1,15 @@
-# Cloud workspaces (`coder-aws` / `coder-gcp` / `coder-oci`)
+# Cloud workspaces (`coder-aws` / `coder-oci`)
 
-Offload builds and agent jobs from your PC to AWS EC2, Google Compute Engine, or Oracle Cloud (OCI)
-while burning free cloud credits safely. Coder provides the dashboard. Jobs run with finite
-deadlines, idle machines stop after five minutes even if your PC is off, and stopped workspaces
-auto-delete after 24 hours unless kept explicitly. GCP stays off until `gcp_project` is set,
-and OCI unless `oci_enabled` is `"true"`; until then their CLIs only list and clean up existing
-resources.
+Offload builds and agent jobs from your PC to AWS EC2 or Oracle Cloud (OCI) while burning free
+cloud credits safely. Coder provides the dashboard. Jobs run with finite deadlines, idle machines
+stop after five minutes even if your PC is off, and stopped workspaces auto-delete after 24 hours
+unless kept explicitly. OCI is disabled unless `oci_enabled` is `"true"`; while disabled,
+`coder-oci` only lists and cleans up existing resources.
 
 ## Usage
 
-Requires Linux with systemd, Nix, and an AWS, Google Cloud, or Oracle Cloud account. The templates
-boot Canonical Ubuntu 24.04 (`eu-central-1` on AWS, `europe-west1-b` on GCP, `eu-turin-1` on OCI).
+Requires Linux with systemd, Nix, and an AWS or Oracle Cloud account. Both templates boot pinned
+Canonical Ubuntu 24.04 images (`eu-central-1` on AWS, `eu-turin-1` on OCI).
 
 ```sh
 nix run .#coder-trial -- start
@@ -20,13 +19,10 @@ nix run .#coder-trial -- login
 nix run .#coder-aws -- setup
 nix run .#coder-aws -- configure-auth
 
-# Google Cloud setup (once; see docs/setup.md for the credit and project steps)
-nix run .#coder-gcp -- setup
-
 # Oracle Cloud setup (once; uses ~/.oci/config profile AWS_INFRA)
 nix run .#coder-oci -- setup
 
-# Daily workflow (identical commands for every provider CLI)
+# Daily workflow (identical commands for coder-aws and coder-oci)
 nix run .#coder-aws -- create build --manifest examples/workspace.json
 nix run .#coder-aws -- run build --project app --timeout 3600 --wait -- make build
 nix run .#coder-aws -- fetch build
@@ -35,8 +31,7 @@ nix run .#coder-aws -- delete build
 
 Create the dashboard account before CLI login. Edit the example manifest to select sources.
 `coder-aws setup` needs AWS bootstrap credentials; `configure-auth` creates a restricted local key
-for routine use. `coder-gcp setup` creates a `coder-workspaces` VPC and a project budget alert.
-`coder-oci setup` creates an isolated `coder-workspaces` compartment, a single
+for routine use. `coder-oci setup` creates an isolated `coder-workspaces` compartment, a single
 shared VCN/IGW/subnet (fitting Oracle's 1-IGW Free Trial limit), a compartment budget, and the
 `oci-private` template.
 
