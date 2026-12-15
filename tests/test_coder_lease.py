@@ -261,6 +261,137 @@ class LeaseTests(unittest.TestCase):
                 ["/usr/local/bin/workspace-lease", "release", "--owner", "job:coder-job-abc123"],
             )
 
+    def test_workspace_job_run_restores_bounded_lease_after_restart_without_extending_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            home = tmp / "home"
+            home.mkdir()
+            state_file = tmp / "lease.json"
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            job_id = "coder-job-restart1"
+            t_start = 1_700_000_000.0
+            timeout_sec = 7000
+            t_restart = t_start + 60.0
+
+            lease_shim = fake_bin / "workspace-lease-shim"
+            lease_shim.write_text(
+                f"#!{sys.executable}\n"
+                "import importlib.util, os, sys\n"
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                f"spec = importlib.util.spec_from_file_location('wl', {str(ROOT / 'assets/coder/workspace_lease.py')!r})\n"
+                "wl = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(wl)\n"
+                "now = float(os.environ['FAKE_NOW'])\n"
+                f"with patch.object(wl, 'STATE', Path({str(state_file)!r})), \\\n"
+                "     patch.object(wl, 'current_boot_id', return_value='boot-1'), \\\n"
+                "     patch.object(wl, 'other_job_running', return_value=True), \\\n"
+                "     patch.object(wl.time, 'time', return_value=now):\n"
+                "    sys.argv = ['workspace-lease', *sys.argv[1:]]\n"
+                "    wl.main()\n"
+            )
+            lease_shim.chmod(0o755)
+            sudo_stub = fake_bin / "sudo"
+            sudo_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == '/usr/local/bin/workspace-lease':\n"
+                f"    sys.exit(subprocess.run([{str(lease_shim)!r}, *args[1:]]).returncode)\n"
+                "sys.exit(subprocess.run(args).returncode)\n"
+            )
+            sudo_stub.chmod(0o755)
+
+            # 1. Controller acquires initial 7300s job lease and initial run writes deadline.
+            with patch.object(lease, "STATE", state_file), \
+                    patch.object(lease, "current_boot_id", return_value="boot-1"), \
+                    patch.object(lease.time, "time", return_value=t_start), \
+                    patch("sys.argv", ["workspace-lease", "hold", str(timeout_sec + 300), "--owner", f"job:{job_id}"]):
+                lease.main()
+            job_dir = home / ".local/state/coder-jobs" / job_id
+            job_dir.mkdir(parents=True)
+            (job_dir / "deadline").write_text(str(t_start + timeout_sec))
+
+            # 2. Simulate external systemctl restart: ExecStopPost finalize releases the job lease,
+            #    then ExecStart re-runs workspace-job run.
+            env = {
+                "HOME": str(home),
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "FAKE_NOW": str(t_restart),
+                "SERVICE_RESULT": "signal",
+                "EXIT_CODE": "killed",
+                "EXIT_STATUS": "TERM",
+            }
+            subprocess.run(
+                [sys.executable, str(ROOT / "assets/coder/workspace_job.py"), "finalize", job_id],
+                env=env, check=True,
+            )
+            # Run workspace-job with a fake clock at t_restart via a tiny launcher so deadline math is deterministic.
+            runner = (
+                "import runpy, sys, time; "
+                f"time.time = lambda: {t_restart!r}; "
+                "sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')"
+            )
+            child = (
+                f"import json, pathlib; "
+                f"pathlib.Path({str(tmp / 'lease-mid.json')!r}).write_text(pathlib.Path({str(state_file)!r}).read_text())"
+            )
+            subprocess.run(
+                [sys.executable, "-c", runner, str(ROOT / "assets/coder/workspace_job.py"),
+                 "run", job_id, str(timeout_sec), sys.executable, "-c", child],
+                env=env, check=True,
+            )
+
+            mid_state = json.loads((tmp / "lease-mid.json").read_text())
+            self.assertIn(f"job:{job_id}", mid_state["leases"])
+            # Preserves original deadline (t_start + 7000 + 300) without extending to t_restart + 7300.
+            self.assertEqual(mid_state["leases"][f"job:{job_id}"], t_start + timeout_sec + 300)
+            self.assertEqual(float((job_dir / "deadline").read_text()), t_start + timeout_sec)
+            # Tick 5m05s after restart must NOT power off while restored job lease is active.
+            with patch.object(lease, "STATE", state_file), \
+                    patch.object(lease, "current_boot_id", return_value="boot-1"), \
+                    patch.object(lease.time, "time", return_value=t_restart + 305), \
+                    patch.object(lease.subprocess, "run") as run_mock, \
+                    patch("sys.argv", ["workspace-lease", "tick"]):
+                lease.main()
+            run_mock.assert_not_called()
+
+    def test_workspace_job_run_exits_124_without_spawning_or_holding_when_deadline_expired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            home = tmp / "home"
+            home.mkdir()
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            sudo_marker = tmp / "sudo-called"
+            sudo_stub = fake_bin / "sudo"
+            sudo_stub.write_text(f"#!{sys.executable}\nimport pathlib; pathlib.Path({str(sudo_marker)!r}).write_text('1')\n")
+            sudo_stub.chmod(0o755)
+            job_id = "coder-job-expired1"
+            job_dir = home / ".local/state/coder-jobs" / job_id
+            job_dir.mkdir(parents=True)
+            (job_dir / "deadline").write_text("1000.0")
+            child_marker = tmp / "child-ran"
+            runner = (
+                "import runpy, sys, time; "
+                "time.time = lambda: 1050.0; "
+                "sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", runner, str(ROOT / "assets/coder/workspace_job.py"),
+                 "run", job_id, "300", sys.executable, "-c", f"import pathlib; pathlib.Path({str(child_marker)!r}).write_text('1')"],
+                env={"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+            )
+            self.assertEqual(res.returncode, 124)
+            self.assertFalse(child_marker.exists())
+            self.assertFalse(sudo_marker.exists())
+            record = json.loads((job_dir / "result.json").read_text())
+            self.assertTrue(record["timed_out"])
+            self.assertEqual(record["exit_status"], 124)
+
 
 if __name__ == "__main__":
     unittest.main()

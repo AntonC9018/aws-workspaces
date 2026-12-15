@@ -219,6 +219,7 @@ resource "aws_instance" "workspace" {
       { path = "/etc/systemd/system/coder-lease.service", content = "[Service]\nType=oneshot\nExecStart=/usr/local/bin/workspace-lease tick\n" },
       { path = "/etc/systemd/system/coder-lease.timer", content = "[Timer]\nOnBootSec=30\nOnUnitActiveSec=15\n[Install]\nWantedBy=timers.target\n" },
       { path = "/var/lib/cloud/scripts/per-boot/coder-lease", permissions = "0755", content = "#!/bin/sh\n/usr/local/bin/workspace-lease hold 600 --owner boot\n" },
+      { path = "/etc/needrestart/conf.d/90-coder-workspace.conf", permissions = "0644", content = "# Keep apt/needrestart from restarting detached Coder jobs or dropping active Coder sessions.\n$nrconf{override_rc}{qr(^coder-job-)} = 0;\n$nrconf{override_rc}{qr(^coder-workspace(\\.service)?$)} = 0;\n" },
     ]
     runcmd = [
       "mkdir -p /home/ubuntu/projects; chown ubuntu:ubuntu /home/ubuntu/projects",

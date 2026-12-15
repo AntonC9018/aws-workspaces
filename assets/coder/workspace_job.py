@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a command in a bounded systemd job and persist its outcome."""
 import json
+import math
 import os
 import signal
 from pathlib import Path
@@ -8,11 +9,17 @@ import subprocess
 import sys
 import time
 
+LEASE_HEADROOM_SECONDS = 300
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(content)
+    os.replace(temp, path)
+
 
 def write_json(path: Path, data: dict) -> None:
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data))
-    os.replace(temp, path)
+    write_text_atomic(path, json.dumps(data))
 
 
 action, job, *command = sys.argv[1:]
@@ -20,9 +27,7 @@ result = Path.home() / ".local/state/coder-jobs" / job
 result.mkdir(parents=True, exist_ok=True)
 deadline_file = result / "deadline"
 if action == "extend":
-    temp = result / "deadline.tmp"
-    temp.write_text(str(time.time() + int(command[0])))
-    os.replace(temp, deadline_file)
+    write_text_atomic(deadline_file, str(time.time() + int(command[0])))
     sys.exit(0)
 if action == "finalize":
     record_path = result / "result.json"
@@ -35,8 +40,30 @@ if action == "finalize":
     subprocess.run(["sudo", "/usr/local/bin/workspace-lease", "release", "--owner", f"job:{job}"], check=True)
     sys.exit(0)
 seconds, *command = command
-deadline_file.write_text(str(time.time() + int(seconds)))
-record = {"job": job, "command": command, "cwd": os.getcwd(), "started": time.time()}
+now = time.time()
+deadline = None
+if deadline_file.exists():
+    try:
+        parsed = float(deadline_file.read_text())
+        if math.isfinite(parsed):
+            deadline = parsed
+    except ValueError:
+        deadline = None
+if deadline is None:
+    deadline = now + int(seconds)
+    write_text_atomic(deadline_file, str(deadline))
+remaining = math.ceil(deadline - now)
+record = {"job": job, "command": command, "cwd": os.getcwd(), "started": now}
+if remaining <= 0:
+    record.update(timed_out=True, exit_status=124, finished=now)
+    write_json(result / "result.json", record)
+    sys.exit(124)
+# Restore/ensure the bounded guest job lease so an external unit restart cannot drop it after ExecStopPost.
+subprocess.run(
+    ["sudo", "/usr/local/bin/workspace-lease", "hold", str(remaining + LEASE_HEADROOM_SECONDS),
+     "--owner", f"job:{job}"],
+    check=True,
+)
 write_json(result / "result.json", record)
 status = 1
 try:

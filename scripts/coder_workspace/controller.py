@@ -237,7 +237,8 @@ def install_worker_helpers(provider: Provider, machine: Instance) -> bool:
         return False
     installer = r'''
 import json, os, pathlib, sys
-for target, content in json.load(sys.stdin).items():
+payload = json.load(sys.stdin)
+for target, content in payload["helpers"].items():
     dest = pathlib.Path("/usr/local/bin") / target
     temp = dest.with_suffix(".tmp")
     temp.write_text(content)
@@ -253,8 +254,15 @@ if per_boot.is_file():
         temp.write_text(patched)
         temp.chmod(0o755)
         os.replace(temp, per_boot)
+nr_path = pathlib.Path("/etc/needrestart/conf.d/90-coder-workspace.conf")
+nr_path.parent.mkdir(parents=True, exist_ok=True)
+temp = nr_path.with_suffix(".tmp")
+temp.write_text(payload["needrestart_conf"])
+temp.chmod(0o644)
+os.replace(temp, nr_path)
 '''
-    remote(machine, ["sudo", "python3", "-c", installer], input=json.dumps(helpers))
+    remote(machine, ["sudo", "python3", "-c", installer],
+           input=json.dumps({"helpers": helpers, "needrestart_conf": NEEDRESTART_CONF}))
     return True
 
 
@@ -337,6 +345,11 @@ BOOT_LEASE_UNIT = (
     "[Install]\n"
     "WantedBy=multi-user.target\n"
 )
+NEEDRESTART_CONF = (
+    "# Keep apt/needrestart from restarting detached Coder jobs or dropping active Coder sessions.\n"
+    "$nrconf{override_rc}{qr(^coder-job-)} = 0;\n"
+    "$nrconf{override_rc}{qr(^coder-workspace(\\.service)?$)} = 0;\n"
+)
 
 
 def repair_bootstrap(provider: Provider, machine: Instance) -> None:
@@ -354,6 +367,7 @@ payload = json.load(sys.stdin)
 config = payload["config"]
 helpers = payload["helpers"]
 boot_unit = payload["boot_unit"]
+needrestart_conf = payload["needrestart_conf"]
 user = pwd.getpwnam("ubuntu")
 os.chown(user.pw_dir, user.pw_uid, user.pw_gid)
 for target, content in helpers.items():
@@ -384,6 +398,12 @@ temp = boot_unit_path.with_suffix(".tmp")
 temp.write_text(boot_unit)
 temp.chmod(0o644)
 os.replace(temp, boot_unit_path)
+nr_path = pathlib.Path("/etc/needrestart/conf.d/90-coder-workspace.conf")
+nr_path.parent.mkdir(parents=True, exist_ok=True)
+temp = nr_path.with_suffix(".tmp")
+temp.write_text(needrestart_conf)
+temp.chmod(0o644)
+os.replace(temp, nr_path)
 for command in config["runcmd"]:
     if command.strip() == "/usr/local/bin/workspace-lease hold 600":
         command = "/usr/local/bin/workspace-lease hold 600 --owner boot"
@@ -392,7 +412,10 @@ subprocess.run(["systemctl", "daemon-reload"], check=True)
 subprocess.run(["systemctl", "enable", "coder-lease-boot.service"], check=True)
 '''
     remote(machine, ["sudo", "python3", "-c", repair],
-           input=json.dumps({"config": config, "helpers": helpers, "boot_unit": BOOT_LEASE_UNIT}))
+           input=json.dumps({
+               "config": config, "helpers": helpers,
+               "boot_unit": BOOT_LEASE_UNIT, "needrestart_conf": NEEDRESTART_CONF,
+           }))
 
 
 def ensure_controller_ssh(provider: Provider, machine: Instance) -> bool:
@@ -470,6 +493,8 @@ def connect(provider: Provider, name: str, *, wait_timeout: int = 240, restart_b
         )
         if ready.returncode == 0:
             if active_jobs(machine):
+                if machine.stopped_since is not None:
+                    provider.set_tags(machine, {"StoppedSince": ""})
                 remember_bridge(name, machine)
                 print(f"{name}: bridge restored; preserving the active job without bootstrap changes")
                 return machine
@@ -1471,7 +1496,11 @@ def gc_workspaces(providers: list[Provider], settings: dict, *,
                             if not dry_run:
                                 prov.stop_instance(inst)
                                 subprocess.run(["systemctl", "--user", "stop", bridge_unit(inst.id)], capture_output=True)
+                                if inst.stopped_since is not None:
+                                    prov.set_tags(inst, {"StoppedSince": now.isoformat()})
                             stopped.append(f"{prov.name}:{inst.name}")
+                        elif inst.stopped_since is not None and not dry_run:
+                            prov.set_tags(inst, {"StoppedSince": ""})
                     elif inst.state == "stopped":
                         if inst.keep_workspace or (not explicit_cutoff and cutoff_hours <= 0):
                             continue

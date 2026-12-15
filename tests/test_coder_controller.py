@@ -680,6 +680,69 @@ class ControllerTests(unittest.TestCase):
             target = fake_lib.restore.call_args.args[0]
             self.assertTrue((target / "retrieved.json").is_file())
 
+    def test_templates_and_bootstrap_exclude_coder_services_from_needrestart(self):
+        import gzip
+        root = Path(__file__).resolve().parents[1]
+        for rel in ("templates/coder-aws/main.tf", "templates/coder-oci/main.tf"):
+            content = (root / rel).read_text()
+            self.assertIn("/etc/needrestart/conf.d/90-coder-workspace.conf", content)
+            self.assertIn("override_rc", content)
+            self.assertIn("coder-job-", content)
+            self.assertIn("coder-workspace", content)
+        # repair_bootstrap and install_worker_helpers also deploy the needrestart exclusion on existing workers.
+        cloud_cfg = {"write_files": [], "runcmd": []}
+        userdata = gzip.compress(("#cloud-config\n" + json.dumps(cloud_cfg)).encode())
+        prov = Mock()
+        prov.name = "aws"
+        prov.template_env_var = "CODER_AWS_TEMPLATE"
+        prov.read_userdata.return_value = userdata
+        machine = inst(state="running", provider="aws")
+        with tempfile.TemporaryDirectory() as directory:
+            tpl = Path(directory)
+            for filename, _ in controller.WORKER_HELPERS:
+                (tpl / filename).write_text(f"# {filename}\n")
+            with patch.dict(controller.os.environ, {"CODER_AWS_TEMPLATE": directory}), \
+                    patch.object(controller, "remote") as remote_mock:
+                controller.repair_bootstrap(prov, machine)
+                controller.install_worker_helpers(prov, machine)
+        self.assertEqual(remote_mock.call_count, 2)
+        repair_script = remote_mock.call_args_list[0].args[1][3]
+        repair_payload = json.loads(remote_mock.call_args_list[0].kwargs["input"])
+        self.assertIn("90-coder-workspace.conf", repair_script)
+        self.assertIn("coder-job-", repair_payload["needrestart_conf"])
+        install_script = remote_mock.call_args_list[1].args[1][3]
+        install_payload = json.loads(remote_mock.call_args_list[1].kwargs["input"])
+        self.assertIn("90-coder-workspace.conf", install_script)
+        self.assertIn("coder-job-", install_payload["needrestart_conf"])
+
+    def test_gc_clears_or_resets_stale_stopped_since_on_running_instances(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        old_stop = (now - dt.timedelta(hours=30)).isoformat()
+        live_with_stale = inst(
+            id="i-live", name="resumed-ws", state="running",
+            tags={"LeaseExpiresAt": (now + dt.timedelta(minutes=15)).isoformat(), "StoppedSince": old_stop},
+        )
+        expired_with_stale = inst(
+            id="i-exp", name="expired-ws", state="running",
+            tags={"LeaseExpiresAt": "2020-01-01T00:00:00+00:00", "StoppedSince": old_stop},
+        )
+        prov = Mock()
+        prov.name = "aws"
+        prov.template_name = "aws-private"
+        prov.list_instances.return_value = [live_with_stale, expired_with_stale]
+        prov.get_instance.side_effect = lambda iid: live_with_stale if iid == "i-live" else expired_with_stale
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(controller, "STATE", Path(directory)), \
+                patch.object(controller, "api", side_effect=[{"id": "owner-1"}, {"workspaces": []}]), \
+                patch.object(controller.subprocess, "run"):
+            result = controller.gc_workspaces([prov], self.settings)
+        self.assertEqual(result["stopped"], ["aws:expired-ws"])
+        prov.stop_instance.assert_called_once_with(expired_with_stale)
+        tag_calls = {c.args[0].id: c.args[1] for c in prov.set_tags.call_args_list}
+        self.assertEqual(tag_calls["i-live"], {"StoppedSince": ""})
+        reset_since = dt.datetime.fromisoformat(tag_calls["i-exp"]["StoppedSince"])
+        self.assertLess(abs((reset_since - now).total_seconds()), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
