@@ -19,20 +19,26 @@ Workers are `amd64` only. Specs take `version: 1`, optional `name` (auto-scoped
 requires matching architecture and `--disk-gb` >= image `disk_gb` (auto-defaults to image size if
 omitted). `bake-image` skips matching hashes and deletes superseded images automatically.
 
+For Windows add `"os": "windows"`. Then `packages` are Chocolatey IDs, and `setup_script` (`.ps1`)
+and `commands` are PowerShell. `create --image` needs no `--os`.
+
 ## Unity Personal activation
 
-On workers with `/usr/local/bin/unity` (Unity CLI v1.0.1):
+On workers with `unity` (Unity CLI v1.0.1) on PATH:
 
 - `coder-aws authorize-unity NAME` activates Personal using cached local auth
   (`~/.local/state/coder-workspaces/unity/auth-bundle.tar`); pass `--login` on first use to print
   the browser sign-in URL and cache auth locally.
+- **Windows: every new worker needs a fresh sign-in.** The cached auth is never used there. Run
+  `coder-aws authorize-unity NAME --login`, send the user the printed URL, and wait up to 10
+  minutes for them.
 - `coder-aws authorize-unity NAME --return` returns returnable seats and clears worker Unity state
   before stopping/deleting. Free Personal seats cannot be returned remotely, so `--return` confirms
   only Personal entitlements remain before wiping worker auth files; other return failures raise and
   keep worker files for retry.
 - Offline `.alf`/`.ulf` (`--create-alf`, `--license FILE`) is Enterprise/Industry only.
 
-Image requirements and pitfalls:
+Linux image requirements and pitfalls:
 
 - Include `unzip` in `packages`: `unity license activate` downloads the licensing client as a zip
   and otherwise fails with "Can't reach the Unity licensing client".

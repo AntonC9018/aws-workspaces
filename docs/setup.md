@@ -18,6 +18,9 @@ a restricted IAM controller key in `~/.aws/coder-workspaces.credentials`, mode
 profile. The restricted policy can terminate only instances carrying this deployment's
 ownership tag and cannot administer IAM.
 
+After updating this repository, run `coder-aws configure-auth` and `coder-aws publish-template`.
+Windows workers need both. Existing workspaces keep their instance and disk.
+
 Configuration lives in `~/.config/coder-workspaces/config.json`. It contains
 non-secret settings only. See [the example](../examples/config.json). Defaults
 select Frankfurt and a pinned Ubuntu image. Changing region also requires a
@@ -71,7 +74,7 @@ during quota preflight until the quota opens those families. After `oci_trial_ex
 ## Private per-project machine images
 
 Projects can define multiple image specs under `.coder-images/<name>.json` (with optional
-`packages`, `setup_script`, `commands`, `arch`, and `disk_gb`). Image names are scoped
+`os`, `packages`, `setup_script`, `commands`, `arch`, and `disk_gb`). Image names are scoped
 automatically by project (`<project>-<name>`). Both AWS AMIs and OCI custom images are private to
 your account or compartment and never include source checkouts or credentials:
 

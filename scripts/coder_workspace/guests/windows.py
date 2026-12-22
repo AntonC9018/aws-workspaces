@@ -77,14 +77,16 @@ if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {{
     Invoke-WebRequest -UseBasicParsing '{CHOCOLATEY_URL}' -OutFile "$stage\\package.zip"
     if ((Get-FileHash "$stage\\package.zip").Hash -ne '{CHOCOLATEY_HASH}') {{ throw 'Chocolatey checksum mismatch' }}
     Expand-Archive -Force "$stage\\package.zip" $stage
-    & "$stage\\tools\\chocolateyInstall.ps1"
+    # The installer loads a library that its own process then keeps open, which blocks the cleanup.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$stage\\tools\\chocolateyInstall.ps1"
+    if ($LASTEXITCODE) {{ throw 'Chocolatey setup failed' }}
     Remove-Item -Recurse -Force $stage
 }}
 """
 CLEAR_UNITY_SESSION = r'''
 $sessions = 'AppData\Roaming', 'AppData\Local', 'AppData\LocalLow' | ForEach-Object { "$env:USERPROFILE\$_\unity*" }
 $licenses = "$env:ProgramData\Unity\*.ulf", "$env:ProgramData\Unity\*.xml"
-Get-Item -Force $sessions, $licenses, "$env:USERPROFILE\.unity" -ErrorAction SilentlyContinue |
+Get-Item -Force ($sessions + $licenses + "$env:USERPROFILE\.unity") -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force
 '''
 # Python and Git stay, because the next bootstrap would only install them again.

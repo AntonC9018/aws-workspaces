@@ -9,7 +9,9 @@ unless kept explicitly. OCI is disabled unless `oci_enabled` is `"true"`; while 
 ## Usage
 
 Requires Linux with systemd, Nix, and an AWS or Oracle Cloud account. Both templates boot pinned
-Canonical Ubuntu 24.04 images (`eu-central-1` on AWS, `eu-turin-1` on OCI).
+Canonical Ubuntu 24.04 images (`eu-central-1` on AWS, `eu-turin-1` on OCI). On AWS,
+`create --os windows` boots Windows Server 2025 instead; see
+[Windows workers](docs/architecture.md#windows-workers).
 
 ```sh
 nix run .#coder-trial -- start
@@ -50,7 +52,7 @@ For private repositories, run `github-setup` once, install the App, then use
 - Local Coder and PostgreSQL hold workspace and Terraform state.
 - Workers connect through private reverse SSH tunnels. Only the controller's IPv4 address can SSH
   into a worker; `connect` updates the security group / NSG automatically if your IPv4 changes.
-- Worker systemd jobs enforce deadlines and drop to a five-minute idle lease after completion.
+- Worker jobs enforce deadlines and drop to a five-minute idle lease after completion.
   On AWS, an EventBridge-triggered Lambda checks `LeaseExpiresAt` tags every minute independently
   of the laptop. On OCI, guest leases run inside the VM, `reconcile` enforces `LeaseExpiresAt`
   every 5 minutes, and preflight checks enforce OCI quotas, `oci_trial_expires`, and

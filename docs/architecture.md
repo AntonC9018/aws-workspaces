@@ -15,7 +15,8 @@ workspaces.
 
 ## Jobs, leases, and waiting
 
-`run` registers a detached systemd job under `ubuntu`. It writes output and exit status to
+`run` registers a detached job: a systemd unit under `ubuntu`, or a scheduled task under
+`Administrator` on Windows. It writes output and exit status to
 `~/.local/state/coder-jobs/<job-id>/` and reads a mutable deadline file. The default timeout is
 300 seconds. Pass a finite `--timeout` before long builds, and use `--wait`, `wait NAME`, or
 `logs NAME` instead of raw SSH polling. One registered job runs per worker.
@@ -28,7 +29,8 @@ shutdown deadline in place.
 ## Cloud safeguards and automatic cleanup
 
 - **Guest lease timer (AWS and OCI):** checks `/var/lib/coder-workspace/lease.json` every 15
-  seconds and runs `systemctl poweroff` when expired. Works even when the laptop is off.
+  seconds (`C:\ProgramData\coder-workspace\lease.json` on Windows) and powers off when expired.
+  Works even when the laptop is off.
 - **AWS stop guard:** EventBridge invokes `stop_guard.py` Lambda every minute to stop owned
   running instances whose `LeaseExpiresAt` tag is missing, invalid, or expired. `create` and
   `resume` also fail closed if `aws-guard` (`~/.local/state/aws-guard/lockdown.json`) is active.
@@ -61,6 +63,22 @@ shutdown deadline in place.
   50–100 GiB (default 50).
 
 The Ubuntu templates do not prove that a NixOS configuration boots and do not provide KVM.
+
+## Windows workers
+
+AWS only. `create --os windows` boots Amazon's newest Windows Server 2025 image at that moment, and
+the workspace stays on it. Jobs, leases, transfers and images work as on Linux, except:
+
+- The hourly price includes a Windows licence, so the same size costs more than on Linux.
+- The default size is `m7i-flex.large`; `t3.small` is rejected. The root disk is at least 50 GiB.
+- The first connect takes several minutes. Access is SSH only; RDP stays closed.
+- Commands run directly. For shell syntax use `bash -c` (Git Bash) or `powershell -Command`.
+- A job's process tree is killed when its command exits or times out, without a grace period.
+- Image specs need `"os": "windows"`. `packages` are Chocolatey IDs, `setup_script` is a PowerShell
+  file, and `commands` are PowerShell lines. A script fails on an error, or if its last program did.
+- Baking resets EC2Launch rather than running Sysprep, so workers from one image share
+  a machine SID.
+- Unity sign-ins cannot be copied between workers. Every new worker needs `authorize-unity --login`.
 
 ## Development
 
