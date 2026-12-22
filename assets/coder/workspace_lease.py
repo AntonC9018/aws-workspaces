@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
 """Guest-side named leases; external cloud guard remains authoritative."""
 import argparse
-import fcntl
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
-STATE = Path("/var/lib/coder-workspace/lease.json")
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import workspace_windows as windows
+else:
+    import fcntl
+
+STATE = windows.LEASE_STATE if WINDOWS else Path("/var/lib/coder-workspace/lease.json")
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 DEFAULT_TIMEOUT = 300
 BOOT_GRACE = 600
+TICK_SECONDS = 15
 OWNER_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 
 
 def current_boot_id():
     """Return the kernel boot UUID so leases never leak across VM stop/start cycles."""
+    if WINDOWS:
+        return windows.boot_id()
     try:
         return BOOT_ID_PATH.read_text().strip()
     except OSError:
@@ -26,6 +36,8 @@ def current_boot_id():
 
 def other_job_running():
     """Whether any coder job is starting or running; finalizing units are in 'deactivating'."""
+    if WINDOWS:
+        return bool(windows.active_jobs())
     units = subprocess.run(
         ["systemctl", "list-units", "--state=activating,running", "--no-legend", "coder-job-*.service"],
         capture_output=True, text=True,
@@ -91,10 +103,36 @@ def _release_owner(state, now, owner):
         state["leases"].pop("legacy", None)
 
 
-def update(action):
+def power_off():
+    if WINDOWS:
+        windows.power_off()
+    else:
+        subprocess.run(["systemctl", "poweroff"], check=True)
+
+
+def watch():
+    """Tick forever, for hosts without a timer that is finer than a minute."""
+    while True:
+        # A fresh process picks up upgraded helpers and cannot take the watchdog down with it.
+        subprocess.run([sys.executable, __file__, "tick"])
+        time.sleep(TICK_SECONDS)
+
+
+@contextlib.contextmanager
+def locked():
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    with STATE.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    path = STATE.with_suffix(".lock")
+    if WINDOWS:
+        with windows.exclusive_lock(path):
+            yield
+    else:
+        with path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def update(action):
+    with locked():
         now = time.time()
         boot_id = current_boot_id()
         raw = json.loads(STATE.read_text()) if STATE.exists() else {}
@@ -115,7 +153,7 @@ def _validate_owner(parser, owner):
 
 def main():
     parser = argparse.ArgumentParser(description="Workspace leases default to five minutes (300s).")
-    parser.add_argument("action", choices=["hold", "release", "tick", "complete", "status"])
+    parser.add_argument("action", choices=["hold", "release", "tick", "watch", "complete", "status"])
     parser.add_argument("seconds", type=int, nargs="?", default=DEFAULT_TIMEOUT)
     parser.add_argument("--owner", help="Named lease scope (e.g. boot, hold, job:<id>, op:<id>)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print resulting lease state as JSON")
@@ -123,7 +161,9 @@ def main():
     if args.seconds <= 0:
         parser.error("timeout must be positive")
 
-    if args.action == "hold":
+    if args.action == "watch":
+        watch()
+    elif args.action == "hold":
         # Ownerless hold maps to 'legacy' so unpatched boot/job scripts never masquerade as explicit user holds.
         owner = _validate_owner(parser, args.owner or "legacy")
         _, payload, now = update(lambda s, t: s["leases"].update({owner: max(s["leases"].get(owner, 0.0), t + args.seconds)}))
@@ -143,10 +183,11 @@ def main():
                         s["leases"].pop(key, None)
             _, payload, now = update(_complete_legacy)
     elif args.action == "status":
-        now = time.time()
-        boot_id = current_boot_id()
-        raw = json.loads(STATE.read_text()) if STATE.exists() else {}
-        payload = _serialize(_load_state(raw, now, boot_id), boot_id)
+        with locked():
+            now = time.time()
+            boot_id = current_boot_id()
+            raw = json.loads(STATE.read_text()) if STATE.exists() else {}
+            payload = _serialize(_load_state(raw, now, boot_id), boot_id)
         print(json.dumps(payload | {"remaining": max(0.0, payload["until"] - now)}))
         return
     else:
@@ -158,7 +199,7 @@ def main():
             return _effective_until(s) <= t
         expired, payload, now = update(_tick)
         if expired:
-            subprocess.run(["systemctl", "poweroff"], check=True)
+            power_off()
         return
 
     if args.as_json:

@@ -11,6 +11,8 @@ import subprocess
 import tarfile
 import tempfile
 
+WINDOWS = os.name == "nt"
+
 
 def git(root, *args):
     return subprocess.run(["git", "-c", "pack.threads=1", "-c", "pack.windowMemory=64m",
@@ -62,6 +64,24 @@ def digest(path):
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             result.update(chunk)
     return result.hexdigest()
+
+
+def restore_mode(path, mode):
+    """Apply a recorded POSIX mode. Windows has no equivalent, so files keep their inherited ACL."""
+    if WINDOWS:
+        return
+    path.chmod(mode)
+    if path.stat().st_mode & 0o777 != mode:
+        raise ValueError("Untracked file mode mismatch")
+
+
+def promote(temporary, destination):
+    """Rename a finished directory into place; Windows virus scanning can hold new files open briefly."""
+    if WINDOWS:
+        import workspace_windows
+        workspace_windows.retry_sharing(lambda: os.rename(temporary, destination))
+    else:
+        os.rename(temporary, destination)
 
 
 def extract_files(archive_path, destination):
@@ -189,8 +209,8 @@ def prepare(stage):
                 git(root, "apply", "--binary", str(patch))
             extract_files(stage / project["name"] / "untracked.tar", root)
             for rel, expected in project["untracked"].items():
-                contained(root, rel).chmod(project["untracked_modes"][rel])
-                if digest(contained(root, rel)) != expected or contained(root, rel).stat().st_mode & 0o777 != project["untracked_modes"][rel]:
+                restore_mode(contained(root, rel), project["untracked_modes"][rel])
+                if digest(contained(root, rel)) != expected:
                     raise ValueError("Untracked file hash mismatch")
             git(root, "remote", "remove", "origin")
         for extra in plan["files"]:
@@ -201,8 +221,8 @@ def prepare(stage):
                 raise ValueError("Extra file hash mismatch")
             shutil.copy2(source, target)
         (temporary / "manifest.json").write_text(json.dumps(plan, indent=2))
-        os.rename(temporary, destination)
-    return {p["name"]: str(destination / p["destination"]) for p in plan["projects"]}
+        promote(temporary, destination)
+    return {p["name"]: (destination / p["destination"]).as_posix() for p in plan["projects"]}
 
 
 def collect(snapshot):
@@ -238,7 +258,7 @@ def collect(snapshot):
         shutil.copy2(source, target)
     plan["result_hashes"] = {p.relative_to(stage).as_posix(): digest(p) for p in stage.rglob("*") if p.is_file()}
     (stage / "manifest.json").write_text(json.dumps(plan, indent=2))
-    return str(stage)
+    return stage.as_posix()
 
 
 def restore(stage):
