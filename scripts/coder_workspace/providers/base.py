@@ -16,6 +16,7 @@ class Instance:
     provider: str
     tags: dict[str, str] = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
+    guest_os: str = "linux"  # key of coder_workspace.guests.GUESTS
 
     @property
     def lease_expires_at(self) -> dt.datetime | None:

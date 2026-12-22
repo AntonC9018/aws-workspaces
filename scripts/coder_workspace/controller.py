@@ -5,7 +5,6 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
-import gzip
 import importlib.util
 import ipaddress
 import json
@@ -25,6 +24,8 @@ import urllib.request
 import uuid
 
 from coder_workspace import images as image_specs
+from coder_workspace import unity
+from coder_workspace.guests import GUESTS, Guest
 from coder_workspace.providers import AwsProvider, Instance, OciProvider, Provider
 from coder_workspace.providers import oci as oci_provider
 from coder_workspace.settings import load as load_settings
@@ -173,109 +174,54 @@ def known_hosts_path(instance_id: str) -> Path:
     return directory / (re.sub(r"[^A-Za-z0-9_.-]", "_", instance_id) + ".hosts")
 
 
-def ssh_args(machine: Instance) -> list[str]:
-    if not machine.public_ip:
-        raise RuntimeError(f"Workspace {machine.name} has no public IP address yet")
+def guest_for(machine: Instance) -> Guest:
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", machine.id)
-    return [
+    return GUESTS[machine.guest_os](machine, [
         "ssh", "-i", str(key_path()), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ForwardAgent=no",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", f"HostKeyAlias={safe_id}",
         "-o", f"UserKnownHostsFile={known_hosts_path(machine.id)}",
-        "ubuntu@" + machine.public_ip,
-    ]
-
-
-def remote(machine: Instance, command: list[str], **kwargs):
-    return run(ssh_args(machine) + [shlex.join(command)], **kwargs)
+    ])
 
 
 DEFAULT_LEASE_SECONDS = 300
-WORKER_HELPERS = (
-    ("workspace_lease.py", "workspace-lease"),
-    ("workspace_job.py", "workspace-job"),
-    ("workspace_transfer.py", "workspace-transfer"),
-    ("github_credential.py", "workspace-github-credential"),
-)
 
 
-def active_jobs(machine: Instance, *, include_deactivating: bool = True) -> list[str]:
-    states = "activating,running,deactivating" if include_deactivating else "activating,running"
-    active = remote(machine, ["systemctl", "list-units", f"--state={states}", "--no-legend",
-                              "coder-job-*.service"], capture_output=True)
-    return [line.split()[0] for line in active.stdout.splitlines() if line.strip()]
-
-
-def _load_worker_helpers(provider: Provider) -> dict[str, str]:
-    helpers = {}
+def load_worker_helpers(provider: Provider, guest: Guest) -> dict[str, str]:
+    """Current helper sources for a guest, keyed by installed name."""
     template_dir = os.environ.get(provider.template_env_var)
     if template_dir:
         root = Path(template_dir)
-        for filename, target in WORKER_HELPERS:
-            source = root / filename
-            if source.is_file():
-                helpers[target] = source.read_text()
+        helpers = {target: (root / filename).read_text() for filename, target in guest.helpers
+                   if (root / filename).is_file()}
         if helpers:
             return helpers
     repo_root = Path(__file__).resolve().parents[2]
-    fallback_paths = {
-        "workspace-lease": repo_root / "assets/coder/workspace_lease.py",
-        "workspace-job": repo_root / "assets/coder/workspace_job.py",
-        "workspace-transfer": Path(__file__).resolve().parent / "transfer.py",
-        "workspace-github-credential": repo_root / "assets/coder/github_credential.py",
-    }
-    for target, source in fallback_paths.items():
-        if source.is_file():
-            helpers[target] = source.read_text()
-    return helpers
+    sources = {filename: repo_root / "assets/coder" / filename for filename, _ in guest.helpers}
+    sources["workspace_transfer.py"] = Path(__file__).resolve().parent / "transfer.py"
+    return {target: sources[filename].read_text() for filename, target in guest.helpers
+            if sources[filename].is_file()}
 
 
 def install_worker_helpers(provider: Provider, machine: Instance) -> bool:
-    helpers = _load_worker_helpers(provider)
+    guest = guest_for(machine)
+    helpers = load_worker_helpers(provider, guest)
     if not helpers:
         return False
-    installer = r'''
-import json, os, pathlib, sys
-payload = json.load(sys.stdin)
-for target, content in payload["helpers"].items():
-    dest = pathlib.Path("/usr/local/bin") / target
-    temp = dest.with_suffix(".tmp")
-    temp.write_text(content)
-    temp.chmod(0o755)
-    os.replace(temp, dest)
-per_boot = pathlib.Path("/var/lib/cloud/scripts/per-boot/coder-lease")
-if per_boot.is_file():
-    original = per_boot.read_text()
-    patched = original.replace("/usr/local/bin/workspace-lease hold 600\n",
-                               "/usr/local/bin/workspace-lease hold 600 --owner boot\n")
-    if patched != original:
-        temp = per_boot.with_suffix(".tmp")
-        temp.write_text(patched)
-        temp.chmod(0o755)
-        os.replace(temp, per_boot)
-nr_path = pathlib.Path("/etc/needrestart/conf.d/90-coder-workspace.conf")
-nr_path.parent.mkdir(parents=True, exist_ok=True)
-temp = nr_path.with_suffix(".tmp")
-temp.write_text(payload["needrestart_conf"])
-temp.chmod(0o644)
-os.replace(temp, nr_path)
-'''
-    remote(machine, ["sudo", "python3", "-c", installer],
-           input=json.dumps({"helpers": helpers, "needrestart_conf": NEEDRESTART_CONF}))
+    guest.install_helpers(helpers)
     return True
 
 
 def guest_lease(provider: Provider, machine: Instance, lease_args: list[str],
                 *, capture_json: bool = False) -> dict | None:
-    cmd = ["sudo", "/usr/local/bin/workspace-lease", *lease_args]
-    if capture_json:
-        cmd.append("--json")
+    guest = guest_for(machine)
+    args = [*lease_args, "--json"] if capture_json else lease_args
     try:
-        res = remote(machine, cmd, capture_output=True)
+        res = guest.lease(args, capture_output=True)
     except subprocess.CalledProcessError as error:
         if error.returncode == 2 and install_worker_helpers(provider, machine):
-            res = remote(machine, cmd, capture_output=True)
+            res = guest.lease(args, capture_output=True)
         else:
             raise
     if not capture_json:
@@ -335,87 +281,15 @@ def scoped_lease(provider: Provider, machine: Instance, seconds: int, owner: str
                       file=sys.stderr)
 
 
-BOOT_LEASE_UNIT = (
-    "[Unit]\n"
-    "Description=Grant startup workspace lease before lease timer ticks\n"
-    "Before=coder-lease.timer\n"
-    "[Service]\n"
-    "Type=oneshot\n"
-    "ExecStart=/usr/local/bin/workspace-lease hold 600 --owner boot\n"
-    "[Install]\n"
-    "WantedBy=multi-user.target\n"
-)
-NEEDRESTART_CONF = (
-    "# Keep apt/needrestart from restarting detached Coder jobs or dropping active Coder sessions.\n"
-    "$nrconf{override_rc}{qr(^coder-job-)} = 0;\n"
-    "$nrconf{override_rc}{qr(^coder-workspace(\\.service)?$)} = 0;\n"
-)
-
-
 def repair_bootstrap(provider: Provider, machine: Instance) -> None:
-    """Reapply declarative bootstrap after an interrupted cloud-init and upgrade runtime helpers."""
-    raw = provider.read_userdata(machine)
-    if raw.startswith(b"\x1f\x8b"):
-        raw = gzip.decompress(raw)
-    config = json.loads(raw.decode().split("\n", 1)[1])
-    helpers = _load_worker_helpers(provider)
-    if "workspace-lease" not in helpers or "workspace-job" not in helpers:
-        raise RuntimeError(f"Could not load runtime helpers for {provider.name} (check {provider.template_env_var})")
-    repair = r'''
-import json, os, pathlib, pwd, grp, subprocess, sys
-payload = json.load(sys.stdin)
-config = payload["config"]
-helpers = payload["helpers"]
-boot_unit = payload["boot_unit"]
-needrestart_conf = payload["needrestart_conf"]
-user = pwd.getpwnam("ubuntu")
-os.chown(user.pw_dir, user.pw_uid, user.pw_gid)
-for target, content in helpers.items():
-    dest = pathlib.Path("/usr/local/bin") / target
-    temp = dest.with_suffix(".tmp")
-    temp.write_text(content)
-    temp.chmod(0o755)
-    os.replace(temp, dest)
-helper_paths = {str(pathlib.Path("/usr/local/bin") / target) for target in helpers}
-for item in config["write_files"]:
-    path = pathlib.Path(item["path"])
-    if str(path) in helper_paths:
-        continue
-    content = item["content"]
-    if str(path) == "/var/lib/cloud/scripts/per-boot/coder-lease":
-        content = content.replace("/usr/local/bin/workspace-lease hold 600\n",
-                                  "/usr/local/bin/workspace-lease hold 600 --owner boot\n")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(content)
-    temp.chmod(int(item.get("permissions", "0644"), 8))
-    if "owner" in item:
-        owner_user, owner_group = item["owner"].split(":")
-        os.chown(temp, pwd.getpwnam(owner_user).pw_uid, grp.getgrnam(owner_group).gr_gid)
-    os.replace(temp, path)
-boot_unit_path = pathlib.Path("/etc/systemd/system/coder-lease-boot.service")
-temp = boot_unit_path.with_suffix(".tmp")
-temp.write_text(boot_unit)
-temp.chmod(0o644)
-os.replace(temp, boot_unit_path)
-nr_path = pathlib.Path("/etc/needrestart/conf.d/90-coder-workspace.conf")
-nr_path.parent.mkdir(parents=True, exist_ok=True)
-temp = nr_path.with_suffix(".tmp")
-temp.write_text(needrestart_conf)
-temp.chmod(0o644)
-os.replace(temp, nr_path)
-for command in config["runcmd"]:
-    if command.strip() == "/usr/local/bin/workspace-lease hold 600":
-        command = "/usr/local/bin/workspace-lease hold 600 --owner boot"
-    subprocess.run(command, shell=True, check=True)
-subprocess.run(["systemctl", "daemon-reload"], check=True)
-subprocess.run(["systemctl", "enable", "coder-lease-boot.service"], check=True)
-'''
-    remote(machine, ["sudo", "python3", "-c", repair],
-           input=json.dumps({
-               "config": config, "helpers": helpers,
-               "boot_unit": BOOT_LEASE_UNIT, "needrestart_conf": NEEDRESTART_CONF,
-           }))
+    """Reapply declarative bootstrap after an interrupted first boot and upgrade runtime helpers."""
+    guest = guest_for(machine)
+    helpers = load_worker_helpers(provider, guest)
+    missing = {target for _, target in guest.helpers} - set(helpers)
+    if missing:
+        raise RuntimeError(f"Could not load runtime helpers for {provider.name} ({', '.join(sorted(missing))}; "
+                           f"check {provider.template_env_var})")
+    guest.repair_bootstrap(provider.read_userdata(machine), helpers)
 
 
 def ensure_controller_ssh(provider: Provider, machine: Instance) -> bool:
@@ -447,13 +321,14 @@ def bridge_matches_ip(machine: Instance) -> bool:
 
 
 def start_bridge(machine: Instance) -> None:
+    guest = guest_for(machine)
     unit = bridge_unit(machine.id)
     subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True)
     run(["systemd-run", "--user", "--quiet", "--collect", "--unit", unit,
          "--description", f"Coder bridge {machine.id} {machine.public_ip}",
          "--property", "Restart=on-failure", "--property", "RestartSec=5",
-         *ssh_args(machine)[:-1], "-NT", "-o", "ExitOnForwardFailure=yes", "-R",
-         "127.0.0.1:7080:127.0.0.1:7080", ssh_args(machine)[-1]])
+         *guest.ssh_options, "-NT", "-o", "ExitOnForwardFailure=yes", "-R",
+         "127.0.0.1:7080:127.0.0.1:7080", guest.ssh_target])
 
 
 def reconnect_bridge(provider: Provider, machine: Instance) -> None:
@@ -465,18 +340,15 @@ def reconnect_bridge(provider: Provider, machine: Instance) -> None:
     start_bridge(machine)
 
 
-CLOUD_INIT_READY_PROBE = (
-    "test -f /var/lib/cloud/instance/boot-finished "
-    "|| (command -v cloud-init >/dev/null && cloud-init status 2>/dev/null "
-    "| grep -Eq 'status: (done|error|degraded|disabled)')"
-)
-
-
-def connect(provider: Provider, name: str, *, wait_timeout: int = 240, restart_bridge: bool = True) -> Instance:
+def connect(provider: Provider, name: str, *, wait_timeout: int | None = None,
+            restart_bridge: bool = True) -> Instance:
     owner = api("users/me")["id"]
     machine = provider.find_instance(name, owner)
     if machine.state != "running":
         raise RuntimeError(f"Workspace is {machine.state}; use coder-{provider.name} resume first")
+    guest = guest_for(machine)
+    if wait_timeout is None:
+        wait_timeout = guest.connect_timeout
     ip_updated = ensure_controller_ssh(provider, machine)
     unit = bridge_unit(machine.id)
     if (restart_bridge or ip_updated or bridge_state({"instance": machine.id}) == "inactive"
@@ -487,12 +359,9 @@ def connect(provider: Provider, name: str, *, wait_timeout: int = 240, restart_b
     for attempt in range(max(1, math.ceil(wait_timeout / 3) + 1)):
         if attempt > 0 and time.monotonic() >= deadline:
             break
-        ready = subprocess.run(
-            [*ssh_args(machine), CLOUD_INIT_READY_PROBE],
-            capture_output=True, text=True,
-        )
+        ready = guest.bootstrap_finished()
         if ready.returncode == 0:
-            if active_jobs(machine):
+            if guest.active_jobs():
                 if machine.stopped_since is not None:
                     provider.set_tags(machine, {"StoppedSince": ""})
                 remember_bridge(name, machine)
@@ -602,261 +471,9 @@ def authorize_repository(provider: Provider, name: str, repo: str, *, write: boo
     credential = github.mint(STATE / "github", repo, write=write)
     with scoped_lease(provider, machine, 300, f"op:auth-{uuid.uuid4().hex[:8]}"):
         source = Path(os.environ["CODER_AWS_GITHUB_HELPER"])
-        remote(machine, ["sudo", "tee", "/usr/local/bin/workspace-github-credential"],
-               input=source.read_text(), stdout=subprocess.DEVNULL)
-        remote(machine, ["sudo", "chmod", "0755", "/usr/local/bin/workspace-github-credential"])
-        install = """
-import hashlib, json, os, pathlib, subprocess, sys
-os.umask(0o077)
-value = json.load(sys.stdin)
-directory = pathlib.Path.home() / ".config/coder-github"
-directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-directory.chmod(0o700)
-path = directory / (hashlib.sha256(value["repo"].lower().encode()).hexdigest() + ".json")
-path.write_text(json.dumps(value["credential"]))
-path.chmod(0o600)
-subprocess.run(["git", "config", "--global", "credential.https://github.com.helper",
-                "/usr/local/bin/workspace-github-credential"], check=True)
-subprocess.run(["git", "config", "--global", "credential.https://github.com.useHttpPath", "true"], check=True)
-"""
-        remote(machine, ["python3", "-c", install], input=json.dumps({"repo": repo, "credential": {
-            "token": credential["token"], "expires_at": credential["expires_at"]}}))
+        guest_for(machine).install_github_credential(source.read_text(), repo, {
+            "token": credential["token"], "expires_at": credential["expires_at"]})
     print(f"{name}: {repo} HTTPS authorization ({'write' if write else 'read-only'}), expires {credential['expires_at']}")
-
-
-UNITY_AUTH_ROOTS = (
-    ".config/unity-cli", ".local/share/unity-cli",
-    ".config/Unity", ".local/share/Unity",
-    ".config/unity3d", ".local/share/unity3d", ".unity",
-    # Unity CLI 1.x keeps its session in the Hub account store and plain-file keyring.
-    ".config/unityhub", ".local/share/UnityAuthBroker", ".local/share/unity-keyring",
-)
-UNITY_AUTH_FILES = (
-    ".config/unityhub/accounts.db",
-    ".config/unityhub/Settings",
-    ".config/unityhub/user-settings.json",
-    ".config/unityhub/languageConfig.json",
-    ".config/unity3d/Unity/config/production.json",
-    ".local/share/unity-keyring/credentials.json",
-    ".local/share/unity-keyring/insecure-storage",
-)
-UNITY_AUTH_DIR_ALLOWLIST = (
-    ".local/share/unity-keyring",
-    ".config/unity-cli",
-    ".local/share/unity-cli",
-)
-UNITY_FILE_STORE_ENV = ("UNITY_INSECURE_STORAGE=1", "UNITY_NO_AUTH_BROKER=1")
-UNITY_PERSONAL_PRODUCTS = frozenset({"Unity Personal", "Asset Store"})
-
-
-def _combine_process_output(proc: subprocess.CompletedProcess) -> str:
-    parts = []
-    for stream in (proc.stderr, proc.stdout):
-        if isinstance(stream, bytes):
-            text = stream.decode("utf-8", "replace").strip()
-        elif isinstance(stream, str):
-            text = stream.strip()
-        else:
-            text = ""
-        if text:
-            parts.append(text)
-    return "\n".join(parts)
-
-
-def _unity_sandboxed_cmd(args: list[str], *, extra_env: tuple[str, ...] = (), runtime_max_sec: int = 180) -> str:
-    """Run Unity CLI under systemd with ~@keyring (EPERM) so it uses the plain-file store."""
-    env_props = " ".join(
-        f"-p {shlex.quote('Environment=' + item)}" for item in (*UNITY_FILE_STORE_ENV, *extra_env)
-    )
-    quoted_args = " ".join(shlex.quote(arg) for arg in args)
-    return (
-        'UNITY_BIN=$(command -v unity) && '
-        'exec sudo systemd-run --quiet --collect --uid="$(id -u)" --gid="$(id -g)" --pipe --wait '
-        f'-p UMask=0077 -p RuntimeMaxSec={int(runtime_max_sec)} '
-        "-p SystemCallErrorNumber=EPERM -p 'SystemCallFilter=~@keyring' "
-        f'-p "Environment=HOME=$HOME" {env_props} '
-        f'"$UNITY_BIN" {quoted_args}'
-    )
-
-
-def _parse_unity_license_products(output: str) -> list[str]:
-    products: list[str] = []
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not lines:
-        return products
-    start = 1 if lines[0].lower().startswith("product\t") else 0
-    for line in lines[start:]:
-        cols = line.split("\t")
-        if cols and cols[0].strip():
-            products.append(cols[0].strip())
-    return products
-
-
-def _unity_unpack_script() -> str:
-    roots_literal = repr(UNITY_AUTH_ROOTS)
-    return f"""
-import io, os, pathlib, sys, tarfile, tempfile
-os.umask(0o077)
-home = pathlib.Path.home().resolve()
-roots = {roots_literal}
-
-def assert_no_symlinks(rel_parts):
-    cur = home
-    for part in rel_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise RuntimeError(f"refusing to traverse symlink in Unity auth path: {{cur}}")
-
-entries = []
-with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode="r") as tf:
-    for member in tf.getmembers():
-        if not member.isfile():
-            raise RuntimeError("unsafe non-file entry in Unity auth bundle")
-        rel = pathlib.PurePosixPath(member.name)
-        posix = rel.as_posix().removeprefix("./")
-        rel = pathlib.PurePosixPath(posix)
-        if rel.is_absolute() or ".." in rel.parts:
-            raise RuntimeError("unsafe path in Unity auth bundle")
-        matched_root = next((r for r in roots if posix.startswith(r + "/")), None)
-        if matched_root is None:
-            raise RuntimeError("unsafe path outside Unity auth roots")
-        assert_no_symlinks(rel.parts)
-        root_dir = (home / matched_root).resolve()
-        dest = (home / posix).resolve()
-        if not dest.is_relative_to(root_dir) or not dest.is_relative_to(home):
-            raise RuntimeError("unsafe path outside Unity auth root")
-        data = tf.extractfile(member).read()
-        entries.append((rel, dest, data))
-
-for rel, dest, data in entries:
-    assert_no_symlinks(rel.parts)
-    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_name = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=dest.parent, prefix=dest.name + ".", suffix=".tmp", delete=False
-        ) as fh:
-            tmp_name = fh.name
-            os.chmod(tmp_name, 0o600)
-            fh.write(data)
-        if dest.suffix == ".db" or data.startswith(b"SQLite format 3\\x00"):
-            for sidecar in ("-wal", "-shm", "-journal"):
-                stale = dest.with_name(dest.name + sidecar)
-                if stale.exists() or stale.is_symlink():
-                    stale.unlink()
-        os.replace(tmp_name, dest)
-        tmp_name = None
-    finally:
-        if tmp_name and os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-
-seal_parts = (".local", "share", "UnityAuthBroker")
-cur = home
-seal_safe = True
-for part in seal_parts:
-    cur = cur / part
-    if cur.is_symlink():
-        seal_safe = False
-        break
-if seal_safe:
-    stale_seal = cur / "token-store.seal"
-    if stale_seal.exists() or stale_seal.is_symlink():
-        stale_seal.unlink()
-"""
-
-
-def _unity_pack_script() -> str:
-    files_literal = repr(UNITY_AUTH_FILES)
-    dirs_literal = repr(UNITY_AUTH_DIR_ALLOWLIST)
-    return f"""
-import io, os, pathlib, sqlite3, sys, tarfile, tempfile, time
-os.umask(0o077)
-home = pathlib.Path.home().resolve()
-allow_files = {files_literal}
-allow_dirs = {dirs_literal}
-excluded_suffixes = (".log", "-wal", "-shm", "-journal", ".seal", ".lock", ".ulf")
-
-def has_symlink_ancestor(path):
-    rel = path.relative_to(home)
-    cur = home
-    for part in rel.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return True
-    return False
-
-candidates = {{}}
-for rel in allow_files:
-    path = home / rel
-    if path.exists() and not has_symlink_ancestor(path) and path.is_file():
-        candidates[rel] = path
-for rel in allow_dirs:
-    base = home / rel
-    if not base.exists() or has_symlink_ancestor(base) or not base.is_dir():
-        continue
-    for path in sorted(base.rglob("*")):
-        if not path.is_file() or has_symlink_ancestor(path):
-            continue
-        sub = path.relative_to(home).as_posix()
-        if sub.endswith(excluded_suffixes):
-            continue
-        candidates[sub] = path
-
-buf = io.BytesIO()
-with tempfile.TemporaryDirectory() as tmpdir, tarfile.open(fileobj=buf, mode="w") as tf:
-    for idx, sub in enumerate(sorted(candidates)):
-        path = candidates[sub]
-        with path.open("rb") as fh:
-            header = fh.read(16)
-            if header == b"SQLite format 3\\x00":
-                snap_path = pathlib.Path(tmpdir) / f"snap-{{idx}}.db"
-                deadline = time.monotonic() + 10.0
-                def _check_deadline(status, remaining, total):
-                    if time.monotonic() > deadline:
-                        raise TimeoutError(f"timed out snapshotting SQLite database {{sub}}")
-                src = None
-                dst = None
-                try:
-                    src = sqlite3.connect(str(path), timeout=5.0)
-                    dst = sqlite3.connect(str(snap_path))
-                    src.backup(dst, pages=64, progress=_check_deadline)
-                except (sqlite3.Error, TimeoutError) as error:
-                    raise RuntimeError(f"failed to snapshot SQLite database {{sub}}: {{error}}") from error
-                finally:
-                    if dst is not None:
-                        dst.close()
-                    if src is not None:
-                        src.close()
-                payload = snap_path.read_bytes()
-            else:
-                payload = header + fh.read()
-        info = tarfile.TarInfo(sub)
-        info.size = len(payload)
-        info.mode = 0o600
-        tf.addfile(info, io.BytesIO(payload))
-sys.stdout.buffer.write(buf.getvalue())
-"""
-
-
-def _validate_unity_auth_bundle(raw: bytes) -> int:
-    """Ensure a Unity CLI auth tar contains only regular files under UNITY_AUTH_ROOTS."""
-    import io
-    import tarfile
-    if not raw:
-        return 0
-    count = 0
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                raise RuntimeError(f"Unsafe non-file entry in Unity auth bundle: {member.name!r}")
-            rel = Path(member.name)
-            if rel.is_absolute() or ".." in rel.parts:
-                raise RuntimeError(f"Unsafe path in Unity auth bundle: {member.name!r}")
-            posix = rel.as_posix().removeprefix("./")
-            if not any(posix.startswith(root + "/") for root in UNITY_AUTH_ROOTS):
-                raise RuntimeError(f"Unexpected path outside Unity auth roots: {member.name!r}")
-            count += 1
-    return count
 
 
 def authorize_unity(provider: Provider, name: str, *, license_path: str | None = None,
@@ -868,183 +485,19 @@ def authorize_unity(provider: Provider, name: str, *, license_path: str | None =
     if machine.state != "running":
         raise RuntimeError("Resume the worker before configuring Unity licensing")
     ensure_controller_ssh(provider, machine)
-    lease = 600 if login else 300
-    with scoped_lease(provider, machine, lease, f"op:unity-{uuid.uuid4().hex[:8]}"):
-        _run_authorize_unity(
-            provider, name, machine, license_path=license_path,
-            create_alf=create_alf, alf_out=alf_out, login=login, return_license=return_license,
-        )
-
-
-def _pack_and_cache_unity_bundle(machine: Instance, bundle: Path, *, announce: bool = True) -> bool:
-    try:
-        packed = subprocess.run(
-            ssh_args(machine) + [shlex.join(["python3", "-c", _unity_pack_script()])],
-            capture_output=True, check=True, timeout=60,
-        ).stdout
-    except subprocess.CalledProcessError as error:
-        detail = _combine_process_output(error)
-        raise RuntimeError(f"Failed to pack Unity CLI auth state on {machine.name}: {detail}") from error
-    if _validate_unity_auth_bundle(packed) > 0:
-        tmp = bundle.with_suffix(".tmp")
-        tmp.write_bytes(packed)
-        tmp.chmod(0o600)
-        os.replace(tmp, bundle)
-        if announce:
-            print(f"Cached Unity CLI auth state to {bundle} (mode 0600)", flush=True)
-        return True
-    if announce:
-        print("warning: no Unity CLI auth files found to cache", file=sys.stderr, flush=True)
-    return False
-
-
-def _run_authorize_unity(provider: Provider, name: str, machine: Instance, *,
-                         license_path: str | None = None, create_alf: bool = False,
-                         alf_out: str | None = None, login: bool = False,
-                         return_license: bool = False) -> None:
     unity_dir = STATE / "unity"
     unity_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     unity_dir.chmod(0o700)
-
-    if return_license:
-        has_cli = subprocess.run(ssh_args(machine) + ["command -v unity >/dev/null"], capture_output=True)
-        wipe_cmd = [
-            "bash", "-c",
-            "rm -rf ~/.config/unity* ~/.local/share/unity* ~/.config/Unity ~/.local/share/Unity ~/.unity "
-            "~/.local/share/UnityAuthBroker",
-        ]
-        if has_cli.returncode != 0:
-            remote(machine, wipe_cmd)
-            print(f"{name}: cleared worker Unity session (Unity CLI not installed)")
-            return
-        ret = subprocess.run(
-            ssh_args(machine) + [_unity_sandboxed_cmd(["license", "return", "-y"])],
-            capture_output=True, text=True,
-        )
-        if ret.returncode == 0:
-            remote(machine, wipe_cmd)
-            print(f"{name}: returned Unity license and cleared worker Unity session")
-            return
-        detail = _combine_process_output(ret)
-        status = subprocess.run(
-            ssh_args(machine) + [_unity_sandboxed_cmd(["license", "status"])],
-            capture_output=True, text=True,
-        )
-        if status.returncode == 4:
-            remote(machine, wipe_cmd)
-            print(f"{name}: no active Unity license; cleared worker Unity session")
-            return
-        products = _parse_unity_license_products(status.stdout) if status.returncode == 0 else []
-        if (products and set(products).issubset(UNITY_PERSONAL_PRODUCTS)
-                and "Personal licenses, can't be returned" in detail):
-            remote(machine, wipe_cmd)
-            print(f"{name}: Unity Personal license cannot be returned remotely; cleared worker Unity session")
-            return
-        raise RuntimeError(
-            f"Failed to return Unity license on {name} (exit {ret.returncode}); "
-            f"keeping worker Unity session for retry.\n{detail}"
-        )
-
-    if create_alf:
-        stage = remote(machine, ["mktemp", "-d", "/tmp/unity-alf-XXXXXXXX"], capture_output=True).stdout.strip()
-        try:
-            alf_log = stage + "/unity-alf.log"
-            remote(machine, ["bash", "-c",
-                f"cd {shlex.quote(stage)} && (unity-editor -batchmode -nographics -createManualActivationFile -logfile {shlex.quote(alf_log)} || true)"])
-            found = remote(machine, ["bash", "-c", f"ls -1 {shlex.quote(stage)}/*.alf 2>/dev/null | head -n 1"],
-                           capture_output=True).stdout.strip()
-            if not found:
-                log_tail = remote(machine, ["bash", "-c", f"tail -n 30 {shlex.quote(alf_log)} 2>/dev/null || true"],
-                                  capture_output=True).stdout
-                raise RuntimeError(f"Unity did not produce a .alf file:\n{log_tail}")
-            target = Path(alf_out).expanduser() if alf_out else (unity_dir / Path(found).name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            data = remote(machine, ["base64", found], capture_output=True).stdout
-            import base64
-            target.write_bytes(base64.b64decode("".join(data.split())))
-            target.chmod(0o600)
-        finally:
-            remote(machine, ["rm", "-rf", stage])
-        print(f"Saved Unity activation request to {target}")
-        print("Offline .alf/.ulf activation is Enterprise/Industry only; for Personal seats run:")
-        print(f"  coder-{provider.name} authorize-unity {name} --login")
-        return
-
-    if license_path:
-        source = Path(license_path).expanduser()
-        if not source.is_file():
-            raise RuntimeError(f"Unity license file not found at {source}")
-        install = """
-import os, pathlib, sys
-os.umask(0o077)
-data = sys.stdin.buffer.read()
-for rel in (".local/share/unity3d/Unity/Unity_lic.ulf", ".config/unity3d/Unity/Unity_lic.ulf"):
-    target = pathlib.Path.home() / rel
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target.write_bytes(data)
-    target.chmod(0o600)
-"""
-        subprocess.run(ssh_args(machine) + [shlex.join(["python3", "-c", install])],
-                       input=source.read_bytes(), check=True)
-        print(f"{name}: delivered private Unity license from {source} (mode 0600)")
-        return
-
-    # Default Personal flow using official Unity CLI (/usr/local/bin/unity).
-    has_cli = subprocess.run(ssh_args(machine) + ["command -v unity >/dev/null"], capture_output=True)
-    if has_cli.returncode != 0:
-        raise RuntimeError(
-            f"Unity CLI not found on {name}. Bake /usr/local/bin/unity into the image "
-            "or pass --license FILE for an Enterprise .ulf."
-        )
-    bundle = unity_dir / "auth-bundle.tar"
-    replayed = False
-    if not login and bundle.is_file():
-        bundle_bytes = bundle.read_bytes()
-        if _validate_unity_auth_bundle(bundle_bytes) == 0:
-            raise RuntimeError(f"Cached Unity auth bundle at {bundle} is empty; run with --login")
-        try:
-            subprocess.run(
-                ssh_args(machine) + [shlex.join(["python3", "-c", _unity_unpack_script()])],
-                input=bundle_bytes, capture_output=True, check=True, timeout=60,
-            )
-        except subprocess.CalledProcessError as error:
-            detail = _combine_process_output(error)
-            raise RuntimeError(f"Failed to unpack Unity auth bundle on {name}: {detail}") from error
-        status = subprocess.run(
-            ssh_args(machine) + [_unity_sandboxed_cmd(["auth", "status"])],
-            capture_output=True, text=True,
-        )
-        if status.returncode != 0:
-            detail = _combine_process_output(status)
-            suffix = f"\n{detail}" if detail else ""
-            raise RuntimeError(
-                f"Cached Unity session was rejected on {name}; re-authenticate with:\n"
-                f"  coder-{provider.name} authorize-unity {name} --login{suffix}"
-            )
-        replayed = True
-    else:
-        print(f"{name}: starting Unity CLI browser sign-in (open the printed URL on your laptop)...", flush=True)
-        # Unity CLI 1.x prefers the RAM-only Linux kernel keyring (keyutils) whenever @keyring syscalls
-        # succeed, skipping credentials.json even with --insecure-storage. Run Unity CLI under ~@keyring
-        # (matching standard container seccomp) so it reads and writes its plain-file store.
-        subprocess.run(
-            ssh_args(machine) + [_unity_sandboxed_cmd(
-                ["auth", "login", "--insecure-storage"],
-                extra_env=("BROWSER=true",),
-                runtime_max_sec=600,
-            )],
-            check=True,
-        )
-        _pack_and_cache_unity_bundle(machine, bundle, announce=True)
-
-    run(ssh_args(machine) + [_unity_sandboxed_cmd(["license", "activate", "--personal", "--accept-eula"])])
-    run(ssh_args(machine) + [_unity_sandboxed_cmd(["license", "status"])])
-    if replayed:
-        try:
-            _pack_and_cache_unity_bundle(machine, bundle, announce=False)
-        except Exception as error:
-            print(f"warning: could not refresh cached Unity auth bundle from {name}: {error}", file=sys.stderr)
-    print(f"{name}: Unity Personal license activated")
+    guest = guest_for(machine)
+    with scoped_lease(provider, machine, 600 if login else 300, f"op:unity-{uuid.uuid4().hex[:8]}"):
+        if return_license:
+            unity.return_license(guest)
+        elif create_alf:
+            unity.create_activation_request(guest, unity_dir, alf_out)
+        elif license_path:
+            unity.install_license_file(guest, license_path)
+        else:
+            unity.activate_personal(guest, unity_dir, login=login)
 
 
 def list_images_cmd(providers: list[Provider], *, as_json: bool = False) -> None:
@@ -1132,50 +585,17 @@ def bake_image(provider: Provider, settings: dict, *, spec_path: str,
                 raise RuntimeError(f"Builder creation failed; see {log}\n{tail}")
             machine = connect(provider, builder)
             acquire_lease(provider, machine, timeout + 600, owner="op:bake")
+            guest = guest_for(machine)
             if spec["packages"]:
-                print(f"Installing {len(spec['packages'])} apt packages...", flush=True)
-                remote(machine, ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get",
-                                 "-o", "DPkg::Lock::Timeout=120", "update", "-qq"])
-                remote(machine, ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get",
-                                 "-o", "DPkg::Lock::Timeout=120", "install",
-                                 "-y", "--no-install-recommends", *spec["packages"]])
+                print(f"Installing {len(spec['packages'])} packages...", flush=True)
+                guest.install_packages(spec["packages"])
             if spec["setup_script_text"]:
                 print("Running image setup_script...", flush=True)
-                remote(machine, ["sudo", "tee", "/tmp/coder-bake-setup.sh"],
-                       input=spec["setup_script_text"], stdout=subprocess.DEVNULL)
-                remote(machine, ["sudo", "chmod", "0755", "/tmp/coder-bake-setup.sh"])
-                remote(machine, ["sudo", "-E", "bash", "/tmp/coder-bake-setup.sh"])
-                remote(machine, ["sudo", "rm", "-f", "/tmp/coder-bake-setup.sh"])
+                guest.run_setup_script(spec["setup_script_text"])
             for cmd in spec["commands"]:
                 print(f"Running image command: {cmd}", flush=True)
-                remote(machine, ["sudo", "-E", "bash", "-lc", cmd])
-            # Sanitize builder state, lease units, host keys, logs, and credentials before snapshotting.
-            sanitize = (
-                "set -e; "
-                "sudo systemctl disable --now coder-workspace.service coder-lease-boot.service coder-lease.timer "
-                "apt-daily.timer apt-daily-upgrade.timer || true; "
-                "sudo rm -rf /etc/systemd/system/coder-workspace.service /etc/systemd/system/coder-lease-boot.service "
-                "/etc/systemd/system/coder-lease.service /etc/systemd/system/coder-lease.timer "
-                "/var/lib/cloud/scripts/per-boot/coder-lease "
-                "/opt/coder-agent.sh /var/lib/coder-workspace/lease.json /var/lib/coder-workspace/lease.lock "
-                "/home/ubuntu/.config/coder-github /home/ubuntu/.config/unity* /home/ubuntu/.local/share/unity* "
-                "/home/ubuntu/.config/Unity /home/ubuntu/.local/share/Unity /home/ubuntu/.unity "
-                "/home/ubuntu/.local/share/UnityAuthBroker /root/.local/share/UnityAuthBroker "
-                "/root/.config/unity* /root/.local/share/unity* /root/.config/Unity /root/.local/share/Unity "
-                "/root/.unity /root/.cache /root/.bash_history /home/ubuntu/.bash_history "
-                "/home/ubuntu/.ssh/authorized_keys /root/.ssh/authorized_keys /etc/ssh/ssh_host_* "
-                "/home/ubuntu/.local/state/coder-jobs /home/ubuntu/.cache/coder-transfers "
-                "/home/ubuntu/projects/snapshots /tmp/coder-bake-* /tmp/unity-* /var/tmp/*; "
-                # Setup runs as root with HOME preserved, so it can leave root-owned dirs in ~ubuntu.
-                "sudo chown -R ubuntu:ubuntu /home/ubuntu; "
-                "sudo apt-get -o DPkg::Lock::Timeout=120 clean || true; "
-                "sudo rm -rf /var/lib/apt/lists/*; "
-                "sudo journalctl --rotate --vacuum-time=1s || true; "
-                "sudo truncate -s 0 /var/log/auth.log /var/log/syslog 2>/dev/null || true; "
-                "sudo cloud-init clean --logs --machine-id; "
-                "sync"
-            )
-            remote(machine, ["bash", "-c", sanitize])
+                guest.run_image_command(cmd)
+            guest.sanitize_for_image()
             print("Stopping builder before snapshotting private image...", flush=True)
             transition(builder, "stop")
             subprocess.run(["systemctl", "--user", "stop", bridge_unit(machine.id)], capture_output=True)
@@ -1208,8 +628,9 @@ def project_record(name: str, machine: Instance | None = None) -> dict:
         snapshot = tags.get("SourceSnapshot", "")
         if not re.fullmatch(r"[0-9a-f]{24}", snapshot):
             raise RuntimeError("No source snapshot registered; run sync with a manifest first")
-        root = "/home/ubuntu/projects/snapshots/" + snapshot
-        plan = json.loads(remote(machine, ["cat", root + "/manifest.json"], capture_output=True).stdout)
+        guest = guest_for(machine)
+        root = f"{guest.projects_dir}/snapshots/{snapshot}"
+        plan = json.loads(guest.read_text(root + "/manifest.json"))
         if plan["snapshot"] != snapshot:
             raise RuntimeError("Remote source registry does not match its cloud record")
         return {"manifest": plan, "instance_id": machine.id, "projects": {
@@ -1223,26 +644,22 @@ def project_record(name: str, machine: Instance | None = None) -> dict:
 def sync_projects(provider: Provider, name: str, machine: Instance, manifest: str) -> None:
     lib = transfer_library()
     ensure_controller_ssh(provider, machine)
-    if active_jobs(machine):
+    guest = guest_for(machine)
+    if guest.active_jobs():
         raise RuntimeError("Wait for the running job before syncing another source snapshot")
-    ready = subprocess.run(ssh_args(machine) + ["test -x /usr/local/bin/workspace-transfer"], capture_output=True)
-    if ready.returncode:
+    if not guest.helpers_installed():
         connect(provider, name)
     with scoped_lease(provider, machine, 900, f"op:sync-{uuid.uuid4().hex[:8]}"):
         with tempfile.TemporaryDirectory(prefix="transfer-", dir=STATE) as temporary:
             inputs = Path(temporary) / "input"
             plan = lib.pack(manifest, inputs)
             print(json.dumps(plan, indent=2), flush=True)
-            remote(machine, ["mkdir", "-p", "/home/ubuntu/.cache/coder-transfers"])
-            stage = remote(machine, ["mktemp", "-d", "/home/ubuntu/.cache/coder-transfers/input-XXXXXXXX"],
-                           capture_output=True).stdout.strip()
+            stage = guest.create_transfer_stage()
             try:
-                run(["rsync", "-azs", "-e", shlex.join(ssh_args(machine)[:-1]), str(inputs) + "/",
-                     ssh_args(machine)[-1] + ":" + stage + "/"])
-                directories = json.loads(remote(machine, ["/usr/local/bin/workspace-transfer", "prepare", stage],
-                                                capture_output=True).stdout)
+                guest.upload(inputs, stage)
+                directories = json.loads(guest.transfer("prepare", stage))
             finally:
-                remote(machine, ["/usr/local/bin/workspace-transfer", "cleanup", stage])
+                guest.transfer("cleanup", stage)
         records = STATE / "manifests"
         records.mkdir(exist_ok=True)
         temp = records / (name + ".tmp")
@@ -1258,16 +675,15 @@ def sync_projects(provider: Provider, name: str, machine: Instance, manifest: st
 def fetch_projects(provider: Provider, name: str, machine: Instance) -> None:
     record = project_record(name, machine)
     install_worker_helpers(provider, machine)
-    stage = json.loads(remote(machine, ["/usr/local/bin/workspace-transfer", "collect",
-                                        record["manifest"]["snapshot"]], capture_output=True).stdout)
+    guest = guest_for(machine)
+    stage = json.loads(guest.transfer("collect", record["manifest"]["snapshot"]))
     target = STATE / "results" / name / (record["manifest"]["snapshot"] + "-" + uuid.uuid4().hex[:8])
     target.mkdir(parents=True)
-    run(["rsync", "-azs", "-e", shlex.join(ssh_args(machine)[:-1]),
-         ssh_args(machine)[-1] + ":" + stage + "/", str(target) + "/"])
+    guest.download(stage, target)
     transfer_library().restore(target)
     (target / "retrieved.json").write_text(json.dumps({
         "verified": True, "retrieved_at": dt.datetime.now(dt.timezone.utc).isoformat()}))
-    remote(machine, ["/usr/local/bin/workspace-transfer", "cleanup", stage])
+    guest.transfer("cleanup", stage)
     print(f"Verified project metadata and artifacts retrieved into {target}", flush=True)
 
 
@@ -1307,7 +723,7 @@ if log_path.exists():
     output = "\n".join(raw[-lines:]) if lines > 0 else "\n".join(raw)
 print(json.dumps({"record": record, "output": output}))
 '''
-    res = remote(machine, ["python3", "-c", script, job_id or "", str(lines)], capture_output=True)
+    res = guest_for(machine).python(script, job_id or "", str(lines), capture_output=True)
     data = json.loads(res.stdout)
     return data["record"], data["output"]
 
@@ -1316,11 +732,11 @@ def wait_for_job(provider: Provider, name: str, machine: Instance, *,
                  job_id: str | None = None, poll: int = 10, max_wait: int = 0) -> int:
     job_id = _normalize_job_id(job_id)
     ensure_controller_ssh(provider, machine)
+    guest = guest_for(machine)
     start = time.monotonic()
-    target_unit = (job_id + ".service") if job_id else None
     while True:
-        running = active_jobs(machine)
-        still_running = (target_unit in running) if target_unit else bool(running)
+        running = guest.active_jobs()
+        still_running = (job_id in running) if job_id else bool(running)
         if not still_running:
             break
         if max_wait > 0 and (time.monotonic() - start) >= max_wait:
@@ -1373,7 +789,7 @@ def delete_workspace(provider: Provider, name: str, *, force: bool = False, keep
     if machine and machine.state == "running" and not force:
         try:
             ensure_controller_ssh(provider, machine)
-            running = active_jobs(machine)
+            running = guest_for(machine).active_jobs()
             if running:
                 raise RuntimeError(f"Job {running[0]} is still running; wait for it or pass --force")
         except subprocess.CalledProcessError as error:
@@ -1904,12 +1320,12 @@ def _run_locked_action(args, provider: Provider, settings: dict, origin: dict | 
             workspace = api("users/me/workspace/" + args.workspace)
             if workspace["latest_build"]["status"] == "failed":
                 ensure_controller_ssh(provider, machine)
-                if active_jobs(machine):
+                if guest_for(machine).active_jobs():
                     raise RuntimeError("Preserve the active job; reconcile Coder after it finishes")
                 transition(args.workspace, "start")
             connect(provider, args.workspace)
             return 0
-        renew(provider, machine, 900)
+        renew(provider, machine, guest_for(machine).boot_allowance)
         workspace = api("users/me/workspace/" + args.workspace)
         if workspace["latest_build"]["status"] != "stopped":
             transition(args.workspace, "stop")
@@ -1958,45 +1374,44 @@ def _run_locked_action(args, provider: Provider, settings: dict, origin: dict | 
         if machine.state != "running":
             raise RuntimeError("Resume the workspace before running commands or holding leases")
         ensure_controller_ssh(provider, machine)
+        guest = guest_for(machine)
         if args.action == "hold":
             acquire_lease(provider, machine, args.timeout + 300, owner="hold")
         elif args.action == "extend":
-            units = active_jobs(machine, include_deactivating=False)
-            if len(units) != 1:
+            jobs = guest.active_jobs(include_finishing=False)
+            if len(jobs) != 1:
                 raise RuntimeError("extend requires exactly one running job (use hold for idle/interactive work)")
-            job = units[0].removesuffix(".service")
+            job = jobs[0]
             lease_owner = f"job:{job}"
             acquire_lease(provider, machine, args.timeout + 300, owner=lease_owner)
             try:
-                remote(machine, ["/usr/local/bin/workspace-job", "extend", job, str(args.timeout)])
+                guest.extend_job(job, args.timeout)
             except BaseException:
                 try:
-                    if f"{job}.service" not in active_jobs(machine, include_deactivating=False):
+                    if job not in guest.active_jobs(include_finishing=False):
                         release_lease(provider, machine, owner=lease_owner)
                 except Exception:
                     pass
                 raise
-            if f"{job}.service" not in active_jobs(machine, include_deactivating=False):
+            if job not in guest.active_jobs(include_finishing=False):
                 release_lease(provider, machine, owner=lease_owner)
                 raise RuntimeError(f"Job {job} finished before extend completed")
         else:
-            if active_jobs(machine):
+            if guest.active_jobs():
                 raise RuntimeError("A job is already running; this worker runs one job at a time")
-            directory = project_record(args.workspace, machine)["projects"].get(args.project) if args.project else "/home/ubuntu/projects"
+            directory = (project_record(args.workspace, machine)["projects"].get(args.project)
+                         if args.project else guest.projects_dir)
             if not directory:
                 raise RuntimeError(f"Unknown manifest project: {args.project}")
             job = "coder-job-" + uuid.uuid4().hex[:12]
             lease_owner = f"job:{job}"
             acquire_lease(provider, machine, args.timeout + 300, owner=lease_owner)
             try:
-                remote(machine, ["sudo", "systemd-run", "--unit", job, "--uid", "ubuntu", "--gid", "ubuntu",
-                    "--property", "WorkingDirectory=" + directory,
-                    "--property", f"ExecStopPost=/usr/local/bin/workspace-job finalize {job}",
-                    "/usr/local/bin/workspace-job", "run", job, str(args.timeout)] + job_command)
+                guest.start_job(job, directory=directory, timeout=args.timeout, command=job_command)
             except BaseException:
-                # Only release the job lease if the transient unit is confirmed not to have started.
+                # Only release the job lease if the job is confirmed not to have started.
                 try:
-                    if f"{job}.service" not in active_jobs(machine):
+                    if job not in guest.active_jobs():
                         release_lease(provider, machine, owner=lease_owner)
                 except Exception:
                     pass
@@ -2009,15 +1424,14 @@ def _run_locked_action(args, provider: Provider, settings: dict, origin: dict | 
         if machine.state != "running":
             raise RuntimeError("Resume the stopped workspace before fetching its preserved results")
         ensure_controller_ssh(provider, machine)
-        if active_jobs(machine):
+        guest = guest_for(machine)
+        if guest.active_jobs():
             raise RuntimeError(f"Wait for the registered job before collecting (use coder-{provider.name} wait {args.workspace})")
         target = STATE / "results" / args.workspace
         target.mkdir(parents=True, exist_ok=True)
         with scoped_lease(provider, machine, 300, f"op:fetch-{uuid.uuid4().hex[:8]}"):
-            logs = subprocess.run(ssh_args(machine) + ["test -d /home/ubuntu/.local/state/coder-jobs"], capture_output=True)
-            if logs.returncode == 0:
-                run(["rsync", "-azs", "-e", shlex.join(ssh_args(machine)[:-1]),
-                     ssh_args(machine)[-1] + ":.local/state/coder-jobs/", str(target) + "/"])
+            if guest.has_directory(guest.jobs_dir):
+                guest.download(guest.jobs_dir, target)
             if (STATE / "manifests" / (args.workspace + ".json")).exists() or "SourceSnapshot" in machine.tags:
                 fetch_projects(provider, args.workspace, machine)
         print(f"Results retrieved into {target}")

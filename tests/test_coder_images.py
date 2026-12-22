@@ -7,7 +7,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from coder_workspace import controller, images
+from coder_workspace import controller, images, unity
+from coder_workspace.guests import LinuxGuest
+from coder_workspace.guests.base import UNITY_FILE_STORE_ENV
 from coder_workspace.providers import AwsProvider, Instance
 
 
@@ -150,8 +152,7 @@ class ImageSpecTests(unittest.TestCase):
                  patch.object(controller, "api", return_value={"id": "owner-1"}), \
                  patch.object(controller, "ensure_controller_ssh"), \
                  patch.object(controller, "renew"), \
-                 patch.object(controller, "remote", side_effect=fake_remote) as remote_mock, \
-                 patch.object(controller, "run") as run_helper_mock, \
+                 patch.object(LinuxGuest, "remote", autospec=True, side_effect=fake_remote) as remote_mock, \
                  patch.object(controller.subprocess, "run", return_value=ok) as run_mock:
                 controller.authorize_unity(prov, "dev", login=True)
             self.assertTrue((state / "unity/auth-bundle.tar").is_file())
@@ -160,7 +161,7 @@ class ImageSpecTests(unittest.TestCase):
             self.assertEqual(len(lease_calls), 2)
             self.assertTrue(lease_calls[0][5].startswith("op:unity-"))
             self.assertEqual(lease_calls[1][2:5], ["release", "--owner", lease_calls[0][5]])
-            run_cmds = [c.args[0][-1] for c in run_helper_mock.call_args_list]
+            run_cmds = [c.args[0][-1] for c in run_mock.call_args_list]
             self.assertTrue(any("license activate --personal --accept-eula" in cmd
                                 and "'SystemCallFilter=~@keyring'" in cmd for cmd in run_cmds))
             self.assertTrue(any("license status" in cmd
@@ -172,7 +173,7 @@ class ImageSpecTests(unittest.TestCase):
             self.assertIn("'SystemCallFilter=~@keyring'", login_cmds[0])
             self.assertIn("UMask=0077", login_cmds[0])
             self.assertIn("RuntimeMaxSec=600", login_cmds[0])
-            for env_item in controller.UNITY_FILE_STORE_ENV:
+            for env_item in UNITY_FILE_STORE_ENV:
                 self.assertIn(env_item, login_cmds[0])
             subprocess.run(["bash", "-n", "-c", login_cmds[0]], check=True)
 
@@ -182,7 +183,7 @@ class ImageSpecTests(unittest.TestCase):
         empty_buf = io.BytesIO()
         with tarfile.open(fileobj=empty_buf, mode="w"):
             pass
-        self.assertEqual(controller._validate_unity_auth_bundle(empty_buf.getvalue()), 0)
+        self.assertEqual(unity.validate_auth_bundle(empty_buf.getvalue()), 0)
 
         poison_buf = io.BytesIO()
         with tarfile.open(fileobj=poison_buf, mode="w") as tf:
@@ -191,7 +192,7 @@ class ImageSpecTests(unittest.TestCase):
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
         with self.assertRaises(RuntimeError):
-            controller._validate_unity_auth_bundle(poison_buf.getvalue())
+            unity.validate_auth_bundle(poison_buf.getvalue())
 
     def test_unity_pack_and_unpack_roundtrip_snapshots_wal_sqlite_and_clears_stale_sidecars(self):
         import io
@@ -247,14 +248,14 @@ class ImageSpecTests(unittest.TestCase):
 
             try:
                 packed = subprocess.run(
-                    [sys.executable, "-c", controller._unity_pack_script()],
+                    [sys.executable, "-c", unity.pack_script()],
                     env={**os.environ, "HOME": str(src_home)},
                     capture_output=True, check=True,
                 ).stdout
             finally:
                 conn.close()
 
-            self.assertGreater(controller._validate_unity_auth_bundle(packed), 0)
+            self.assertGreater(unity.validate_auth_bundle(packed), 0)
             with tarfile.open(fileobj=io.BytesIO(packed), mode="r") as tf:
                 members = tf.getmembers()
                 names = {m.name for m in members}
@@ -286,7 +287,7 @@ class ImageSpecTests(unittest.TestCase):
             (dst_hub / "accounts.db-journal").write_bytes(b"stale-journal-garbage")
 
             subprocess.run(
-                [sys.executable, "-c", controller._unity_unpack_script()],
+                [sys.executable, "-c", unity.unpack_script()],
                 input=packed,
                 env={**os.environ, "HOME": str(dst_home)},
                 check=True,
@@ -343,7 +344,7 @@ class ImageSpecTests(unittest.TestCase):
                 broker.mkdir(parents=True)
                 (broker / "token-store.seal").write_bytes(b"keep-on-failure")
                 res = subprocess.run(
-                    [sys.executable, "-c", controller._unity_unpack_script()],
+                    [sys.executable, "-c", unity.unpack_script()],
                     input=raw, env={**os.environ, "HOME": str(dst_home)}, capture_output=True,
                 )
                 self.assertNotEqual(res.returncode, 0)
@@ -363,7 +364,7 @@ class ImageSpecTests(unittest.TestCase):
             (dst_home / ".config").mkdir()
             (dst_home / ".config/unityhub").symlink_to(dst_home / ".ssh")
             res = subprocess.run(
-                [sys.executable, "-c", controller._unity_unpack_script()],
+                [sys.executable, "-c", unity.unpack_script()],
                 input=valid_buf.getvalue(), env={**os.environ, "HOME": str(dst_home)}, capture_output=True,
             )
             self.assertNotEqual(res.returncode, 0)
@@ -376,7 +377,7 @@ class ImageSpecTests(unittest.TestCase):
             hub.mkdir(parents=True)
             (hub / "accounts.db").write_bytes(b"SQLite format 3\x00" + b"\xff" * 64)
             res = subprocess.run(
-                [sys.executable, "-c", controller._unity_pack_script()],
+                [sys.executable, "-c", unity.pack_script()],
                 env={**os.environ, "HOME": str(src_home)}, capture_output=True, text=True,
             )
             self.assertNotEqual(res.returncode, 0)
@@ -431,15 +432,16 @@ class ImageSpecTests(unittest.TestCase):
                  patch.object(controller, "api", return_value={"id": "owner-1"}), \
                  patch.object(controller, "ensure_controller_ssh"), \
                  patch.object(controller, "renew"), \
-                 patch.object(controller, "remote", side_effect=fake_remote), \
-                 patch.object(controller, "run") as run_helper_mock, \
+                 patch.object(LinuxGuest, "remote", autospec=True, side_effect=fake_remote), \
                  patch.object(controller.subprocess, "run", side_effect=ok_subproc) as sub_mock:
                 controller.authorize_unity(prov, "dev", login=False)
             self.assertEqual((state / "unity/auth-bundle.tar").read_bytes(), refreshed.getvalue())
             self.assertFalse(any("auth login" in c.args[0][-1] for c in sub_mock.call_args_list))
             self.assertTrue(any("auth status" in c.args[0][-1] and "'SystemCallFilter=~@keyring'" in c.args[0][-1]
                                 for c in sub_mock.call_args_list))
-            self.assertEqual(run_helper_mock.call_count, 2)
+            licensed = [c.args[0][-1] for c in sub_mock.call_args_list if '"$UNITY_BIN" license' in c.args[0][-1]]
+            self.assertEqual([cmd.rsplit('"$UNITY_BIN" ', 1)[1] for cmd in licensed],
+                             ["license activate --personal --accept-eula", "license status"])
 
         # Rejection path: whitespace-only stderr must not hide stdout rejection details.
         with tempfile.TemporaryDirectory() as directory:
@@ -456,7 +458,7 @@ class ImageSpecTests(unittest.TestCase):
                  patch.object(controller, "api", return_value={"id": "owner-1"}), \
                  patch.object(controller, "ensure_controller_ssh"), \
                  patch.object(controller, "renew"), \
-                 patch.object(controller, "remote", side_effect=fake_remote), \
+                 patch.object(LinuxGuest, "remote", autospec=True, side_effect=fake_remote), \
                  patch.object(controller.subprocess, "run", side_effect=fail_subproc):
                 with self.assertRaisesRegex(RuntimeError, "You are not signed in"):
                     controller.authorize_unity(prov, "dev", login=False)
@@ -516,7 +518,7 @@ class ImageSpecTests(unittest.TestCase):
                      patch.object(controller, "api", return_value={"id": "owner-1"}), \
                      patch.object(controller, "ensure_controller_ssh"), \
                      patch.object(controller, "renew"), \
-                     patch.object(controller, "remote", side_effect=fake_remote) as remote_mock, \
+                     patch.object(LinuxGuest, "remote", autospec=True, side_effect=fake_remote) as remote_mock, \
                      patch.object(controller.subprocess, "run", side_effect=fake_subproc):
                     if err_re:
                         with self.assertRaisesRegex(RuntimeError, err_re):
@@ -544,8 +546,8 @@ class ImageSpecTests(unittest.TestCase):
             m2 = Instance(id="ocid1.instance.two", name="b", state="running", public_ip="92.4.223.1",
                           instance_type="e5-2c-8g", provider="oci", tags={})
             with patch.object(controller, "STATE", state):
-                args1 = controller.ssh_args(m1)
-                args2 = controller.ssh_args(m2)
+                args1 = controller.guest_for(m1).ssh()
+                args2 = controller.guest_for(m2).ssh()
             kh1 = [a for a in args1 if a.startswith("UserKnownHostsFile=")][0]
             kh2 = [a for a in args2 if a.startswith("UserKnownHostsFile=")][0]
             self.assertNotEqual(kh1, kh2)

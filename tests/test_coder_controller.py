@@ -5,10 +5,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from coder_workspace import controller
+from coder_workspace.guests import LinuxGuest, linux
 from coder_workspace.providers import AwsProvider, Instance
 from coder_workspace.providers.aws import controller_policy
 from coder_workspace.settings import load as load_settings
@@ -34,7 +35,7 @@ class ControllerTests(unittest.TestCase):
         plan = {"snapshot": snapshot, "projects": [{"name": "main", "destination": "src/main"}]}
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(controller, "STATE", Path(directory)), \
-                patch.object(controller, "remote", return_value=Mock(stdout=json.dumps(plan))):
+                patch.object(LinuxGuest, "remote", autospec=True, return_value=Mock(stdout=json.dumps(plan))):
             record = controller.project_record("smoke", machine)
         self.assertEqual(record["projects"]["main"], "/home/ubuntu/projects/snapshots/" + snapshot + "/src/main")
 
@@ -178,7 +179,7 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller, "STATE", Path(directory)), \
                 patch.object(controller, "api", side_effect=[{"id": "owner-1"}, {"id": "ws-1"}]), \
                 patch.object(controller, "ensure_controller_ssh"), \
-                patch.object(controller, "active_jobs", return_value=["coder-job-abc.service"]):
+                patch.object(LinuxGuest, "active_jobs", return_value=["coder-job-abc.service"]):
             with self.assertRaises(RuntimeError):
                 controller.delete_workspace(prov, "smoke", force=False)
         with tempfile.TemporaryDirectory() as directory:
@@ -268,7 +269,7 @@ class ControllerTests(unittest.TestCase):
         prov = Mock()
         machine = inst(state="running")
         with patch.object(controller, "ensure_controller_ssh"), \
-                patch.object(controller, "active_jobs", side_effect=[["coder-job-1.service"], []]), \
+                patch.object(LinuxGuest, "active_jobs", side_effect=[["coder-job-1"], []]), \
                 patch.object(controller, "read_job_logs", return_value=({"job": "coder-job-1", "exit_status": 0}, "ok\n")), \
                 patch.object(controller.time, "sleep"):
             code = controller.wait_for_job(prov, "smoke", machine, job_id="coder-job-1.service", poll=1)
@@ -357,10 +358,10 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller, "bridge_state", return_value="active"), \
                 patch.object(controller, "bridge_target_ip", return_value="198.51.100.1"), \
                 patch.object(controller, "start_bridge") as start_mock, \
-                patch.object(controller, "active_jobs", return_value=[]), \
+                patch.object(LinuxGuest, "active_jobs", return_value=[]), \
                 patch.object(controller, "repair_bootstrap"), \
                 patch.object(controller, "remember_bridge"), \
-                patch.object(controller, "remote", return_value=Mock(stdout=lease_json)), \
+                patch.object(LinuxGuest, "remote", autospec=True, return_value=Mock(stdout=lease_json)), \
                 patch.object(controller.subprocess, "run", return_value=Mock(returncode=0, stdout="", stderr="")):
             controller.connect(prov, "smoke", wait_timeout=5, restart_bridge=False)
         start_mock.assert_called_once_with(machine)
@@ -407,15 +408,15 @@ class ControllerTests(unittest.TestCase):
                         patch.object(controller, "api", return_value={"id": "owner-1"}), \
                         patch.object(controller, "ensure_controller_ssh", return_value=False), \
                         patch.object(controller, "start_bridge"), \
-                        patch.object(controller, "active_jobs", return_value=[]), \
+                        patch.object(LinuxGuest, "active_jobs", return_value=[]), \
                         patch.object(controller, "repair_bootstrap"), \
                         patch.object(controller, "remember_bridge"), \
-                        patch.object(controller, "remote", return_value=Mock(stdout=lease_json)) as remote_mock, \
+                        patch.object(LinuxGuest, "remote", autospec=True, return_value=Mock(stdout=lease_json)) as remote_mock, \
                         patch.object(controller.subprocess, "run", return_value=Mock(returncode=0, stdout="", stderr="")) as sub_mock:
                     controller.connect(prov, "smoke", wait_timeout=5)
                 self.assertIn("cloud-init status", sub_mock.call_args.args[0][-1])
                 remote_mock.assert_called_once_with(
-                    machine, ["sudo", "/usr/local/bin/workspace-lease", "release", "--owner", "boot", "--json"],
+                    ANY, ["sudo", "/usr/local/bin/workspace-lease", "release", "--owner", "boot", "--json"],
                     capture_output=True,
                 )
                 tags = prov.set_tags.call_args.args[1]
@@ -431,14 +432,14 @@ class ControllerTests(unittest.TestCase):
         machine = inst(state="running", provider="oci")
         err2 = subprocess.CalledProcessError(2, ["ssh"])
         ok = Mock(stdout=json.dumps({"until": 1300, "remaining": 300.0}))
-        with patch.object(controller, "remote", side_effect=[err2, ok]) as remote_mock, \
+        with patch.object(LinuxGuest, "remote", autospec=True, side_effect=[err2, ok]) as remote_mock, \
                 patch.object(controller, "install_worker_helpers", return_value=True) as upgrade_mock:
             result = controller.guest_lease(prov, machine, ["release", "--owner", "boot"], capture_json=True)
         upgrade_mock.assert_called_once_with(prov, machine)
         self.assertEqual(remote_mock.call_count, 2)
         self.assertEqual(result["remaining"], 300.0)
         # Non-2 exit codes must not trigger helper reinstall.
-        with patch.object(controller, "remote", side_effect=subprocess.CalledProcessError(255, ["ssh"])), \
+        with patch.object(LinuxGuest, "remote", autospec=True, side_effect=subprocess.CalledProcessError(255, ["ssh"])), \
                 patch.object(controller, "install_worker_helpers") as upgrade_mock:
             with self.assertRaises(subprocess.CalledProcessError):
                 controller.guest_lease(prov, machine, ["release", "--owner", "boot"], capture_json=True)
@@ -477,7 +478,7 @@ class ControllerTests(unittest.TestCase):
         prov.find_instance.return_value = machine
         for check_effect, should_release in (
             ([[], []], True),                                 # Confirmed unit did not start
-            ([[], ["coder-job-deadbeef1234.service"]], False),  # Unit started before SSH dropped
+            ([[], ["coder-job-deadbeef1234"]], False),  # Unit started before SSH dropped
             ([[], RuntimeError("ssh down")], False),          # Launch state unknown
         ):
             with self.subTest(should_release=should_release), tempfile.TemporaryDirectory() as directory:
@@ -486,10 +487,10 @@ class ControllerTests(unittest.TestCase):
                         patch.object(controller, "make_provider", return_value=prov), \
                         patch.object(controller, "api", return_value={"id": "owner-1"}), \
                         patch.object(controller, "ensure_controller_ssh"), \
-                        patch.object(controller, "active_jobs", side_effect=check_effect), \
+                        patch.object(LinuxGuest, "active_jobs", side_effect=check_effect), \
                         patch.object(controller, "acquire_lease") as acq_mock, \
                         patch.object(controller, "release_lease") as rel_mock, \
-                        patch.object(controller, "remote", side_effect=subprocess.CalledProcessError(255, ["ssh"])), \
+                        patch.object(LinuxGuest, "remote", autospec=True, side_effect=subprocess.CalledProcessError(255, ["ssh"])), \
                         patch.object(controller.uuid, "uuid4", return_value=Mock(hex="deadbeef12345678")), \
                         patch("sys.argv", ["coder-oci", "run", "smoke", "--timeout", "1200", "--", "true"]):
                     with self.assertRaises(subprocess.CalledProcessError):
@@ -512,9 +513,9 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller, "make_provider", return_value=prov), \
                 patch.object(controller, "api", return_value={"id": "owner-1"}), \
                 patch.object(controller, "ensure_controller_ssh"), \
-                patch.object(controller, "active_jobs", side_effect=[["coder-job-1.service"], []]), \
+                patch.object(LinuxGuest, "active_jobs", side_effect=[["coder-job-1"], []]), \
                 patch.object(controller, "acquire_lease", side_effect=lambda *a, **kw: call_order.append("acquire")), \
-                patch.object(controller, "remote", side_effect=lambda *a, **kw: call_order.append("extend")), \
+                patch.object(LinuxGuest, "remote", autospec=True, side_effect=lambda *a, **kw: call_order.append("extend")), \
                 patch.object(controller, "release_lease", side_effect=lambda *a, **kw: call_order.append("release")), \
                 patch("sys.argv", ["coder-oci", "extend", "smoke", "--timeout", "900"]):
             with self.assertRaisesRegex(RuntimeError, "finished before extend completed"):
@@ -558,11 +559,11 @@ class ControllerTests(unittest.TestCase):
 
     def test_active_jobs_includes_activating_and_deactivating_by_default(self):
         machine = inst(state="running")
-        with patch.object(controller, "remote", return_value=Mock(stdout="coder-job-1.service loaded deactivating\n")) as remote_mock:
-            jobs = controller.active_jobs(machine)
-            self.assertEqual(jobs, ["coder-job-1.service"])
+        with patch.object(LinuxGuest, "remote", autospec=True, return_value=Mock(stdout="coder-job-1.service loaded deactivating\n")) as remote_mock:
+            guest = controller.guest_for(machine)
+            self.assertEqual(guest.active_jobs(), ["coder-job-1"])
             self.assertIn("--state=activating,running,deactivating", remote_mock.call_args.args[1])
-            controller.active_jobs(machine, include_deactivating=False)
+            guest.active_jobs(include_finishing=False)
             self.assertIn("--state=activating,running", remote_mock.call_args.args[1])
 
     def test_sync_projects_uses_scoped_lease_and_preserves_longer_hold(self):
@@ -579,7 +580,7 @@ class ControllerTests(unittest.TestCase):
         def fake_remote(_machine, cmd, **_kwargs):
             if cmd[:3] == ["sudo", "/usr/local/bin/workspace-lease", "release"]:
                 return Mock(stdout=release_json)
-            if cmd[:2] == ["mktemp", "-d"]:
+            if cmd[:2] == ["python3", "-c"]:
                 return Mock(stdout="/home/ubuntu/.cache/coder-transfers/input-1\n")
             if cmd[:2] == ["/usr/local/bin/workspace-transfer", "prepare"]:
                 return Mock(stdout=json.dumps({"main": "/home/ubuntu/projects/snapshots/" + "a" * 24 + "/main"}))
@@ -588,10 +589,10 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller, "STATE", Path(directory)), \
                 patch.object(controller, "transfer_library", return_value=fake_lib), \
                 patch.object(controller, "ensure_controller_ssh"), \
-                patch.object(controller, "active_jobs", return_value=[]), \
+                patch.object(LinuxGuest, "active_jobs", return_value=[]), \
                 patch.object(controller, "renew") as renew_mock, \
-                patch.object(controller, "remote", side_effect=fake_remote) as remote_mock, \
-                patch.object(controller, "run"), \
+                patch.object(LinuxGuest, "remote", autospec=True, side_effect=fake_remote) as remote_mock, \
+                patch.object(linux, "run"), \
                 patch.object(controller.subprocess, "run", return_value=Mock(returncode=0)):
             controller.sync_projects(prov, "smoke", machine, "manifest.json")
         lease_cmds = [c.args[1] for c in remote_mock.call_args_list if c.args[1][:2] == ["sudo", "/usr/local/bin/workspace-lease"]]
@@ -625,20 +626,20 @@ class ControllerTests(unittest.TestCase):
         machine = inst(state="running", provider="oci")
         with tempfile.TemporaryDirectory() as directory:
             tpl = Path(directory)
-            for filename, _ in controller.WORKER_HELPERS:
+            for filename, _ in LinuxGuest.helpers:
                 (tpl / filename).write_text(f"# new {filename}\n")
             with patch.dict(controller.os.environ, {"CODER_OCI_TEMPLATE": directory}), \
-                    patch.object(controller, "remote") as remote_mock:
+                    patch.object(LinuxGuest, "remote", autospec=True) as remote_mock:
                 controller.repair_bootstrap(prov, machine)
         remote_mock.assert_called_once()
         script = remote_mock.call_args.args[1][3]
         payload = json.loads(remote_mock.call_args.kwargs["input"])
-        self.assertEqual(set(payload["helpers"].keys()), {t for _, t in controller.WORKER_HELPERS})
+        self.assertEqual(set(payload["helpers"].keys()), {t for _, t in LinuxGuest.helpers})
         self.assertIn("coder-lease-boot.service", script)
         self.assertIn("if str(path) in helper_paths:", script)
         self.assertLess(script.index("for target, content in helpers.items():"), script.index('for command in config["runcmd"]:'))
         # Missing helpers must raise rather than downgrading.
-        with patch.object(controller, "_load_worker_helpers", return_value={}):
+        with patch.object(controller, "load_worker_helpers", return_value={}):
             with self.assertRaises(RuntimeError):
                 controller.repair_bootstrap(prov, machine)
 
@@ -665,8 +666,8 @@ class ControllerTests(unittest.TestCase):
             with patch.object(controller, "STATE", state), \
                     patch.object(controller, "install_worker_helpers", return_value=True) as install_mock, \
                     patch.object(controller, "transfer_library", return_value=fake_lib), \
-                    patch.object(controller, "remote", side_effect=fake_remote) as remote_mock, \
-                    patch.object(controller, "run") as run_mock:
+                    patch.object(LinuxGuest, "remote", autospec=True, side_effect=fake_remote) as remote_mock, \
+                    patch.object(linux, "run") as run_mock:
                 controller.fetch_projects(prov, "smoke", machine)
             install_mock.assert_called_once_with(prov, machine)
             remote_cmds = [c.args[1] for c in remote_mock.call_args_list]
@@ -699,10 +700,10 @@ class ControllerTests(unittest.TestCase):
         machine = inst(state="running", provider="aws")
         with tempfile.TemporaryDirectory() as directory:
             tpl = Path(directory)
-            for filename, _ in controller.WORKER_HELPERS:
+            for filename, _ in LinuxGuest.helpers:
                 (tpl / filename).write_text(f"# {filename}\n")
             with patch.dict(controller.os.environ, {"CODER_AWS_TEMPLATE": directory}), \
-                    patch.object(controller, "remote") as remote_mock:
+                    patch.object(LinuxGuest, "remote", autospec=True) as remote_mock:
                 controller.repair_bootstrap(prov, machine)
                 controller.install_worker_helpers(prov, machine)
         self.assertEqual(remote_mock.call_count, 2)
