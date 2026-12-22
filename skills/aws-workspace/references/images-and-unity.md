@@ -31,7 +31,9 @@ On workers with `unity` (Unity CLI v1.0.1) on PATH:
   the browser sign-in URL and cache auth locally.
 - **Windows: every new worker needs a fresh sign-in.** The cached auth is never used there. Ask
   whether the user is ready first: the sign-in URL expires after 5 minutes. Then run
-  `coder-aws authorize-unity NAME --login` in the background and send them the printed URL.
+  `coder-aws authorize-unity NAME --login` in the background and send them the printed URL. They
+  must click **Allow Login Request** on the last page. If activation then fails, retry without
+  `--login`: that worker keeps the sign-in.
 - `coder-aws authorize-unity NAME --return` returns returnable seats and clears worker Unity state
   before stopping/deleting. Free Personal seats cannot be returned remotely, so `--return` confirms
   only Personal entitlements remain before wiping worker auth files; other return failures raise and
