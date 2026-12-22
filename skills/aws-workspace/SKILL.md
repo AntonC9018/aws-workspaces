@@ -15,7 +15,7 @@ Coder refuses connection, run `coder-trial start`.
   `c7i-flex.large` (2v/4G), `m7i-flex.large` (2v/8G), `c7i-flex.xlarge` (4v/8G),
   `m7i-flex.xlarge` (4v/16G).
 - Windows Server 2025 (`create --os windows`): only when the task needs Windows; costs more.
-  Default `m7i-flex.large`, no `t3.small`, disk 50–100. Creation takes minutes.
+  Default `m7i-flex.large`, no `t3.small`, disk 50–100 (default 50). Creation takes minutes.
 
 ## Lifecycle and rules
 
