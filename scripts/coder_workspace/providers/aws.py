@@ -19,6 +19,9 @@ AWS_GUARD_LOCKDOWN: Path | None = None
 INSTANCE_TYPES = ("t3.small", "c7i-flex.large", "m7i-flex.large", "c7i-flex.xlarge", "m7i-flex.xlarge")
 # AWS withdraws Windows images a few months after replacing them, so their IDs cannot be pinned.
 WINDOWS_IMAGE_NAME = "Windows_Server-2025-English-Full-Base"
+# A disk's first snapshot copies every used block, which takes over half an hour for plain Windows.
+IMAGE_TIMEOUT_SECONDS = 7200
+IMAGE_POLL_SECONDS = 15
 AMI_ID_RE = re.compile(r"^ami-[0-9a-f]+$")
 
 
@@ -471,7 +474,8 @@ class AwsProvider(Provider):
         )
         image_id = response["ImageId"]
         waiter = ec2.get_waiter("image_available")
-        waiter.wait(ImageIds=[image_id], WaiterConfig={"Delay": 15, "MaxAttempts": 100})
+        waiter.wait(ImageIds=[image_id], WaiterConfig={
+            "Delay": IMAGE_POLL_SECONDS, "MaxAttempts": IMAGE_TIMEOUT_SECONDS // IMAGE_POLL_SECONDS})
         return {"id": image_id, "name": image_name, "hash": image_hash, "arch": arch,
                 "disk_gb": disk_gb, "provider": "aws"}
 

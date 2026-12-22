@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 
 from coder_workspace.guests.base import Guest, UNITY_FILE_STORE_ENV
+from coder_workspace.providers.base import Instance
 
 ROOT = "C:/coder"
 # cmd.exe, the SSH shell, does not accept forward slashes in a command name.
@@ -125,6 +126,12 @@ class WindowsGuest(Guest):
     boot_allowance = 1500
     can_copy_unity_session = False
     unity_license_files = ("C:/ProgramData/Unity/Unity_lic.ulf",)
+
+    def __init__(self, machine: Instance, ssh_options: list[str]):
+        # Windows Server ships an SSH server without post-quantum key exchange, and newer clients warn
+        # about that on every command. Older clients do not know the option.
+        super().__init__(machine, [*ssh_options, "-o", "IgnoreUnknown=WarnWeakCrypto",
+                                   "-o", "WarnWeakCrypto=no-pq-kex"])
 
     def command_line(self, argv: list[str]) -> str:
         """Carry arguments as base64, which cmd.exe and PowerShell both pass through unchanged."""
