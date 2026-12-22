@@ -562,7 +562,9 @@ class OciProvider(Provider):
     def default_builder_type(self, arch: str) -> str:
         return "a1-2c-12g" if arch == "arm64" else "e5-4c-16g"
 
-    def base_image_id(self, arch: str) -> str:
+    def base_image_id(self, arch: str, guest_os: str = "linux") -> str:
+        if guest_os != "linux":
+            raise RuntimeError(f"OCI workers do not support {guest_os}")
         return self.settings["oci_arm_image_id"] if arch == "arm64" else self.settings["oci_x86_image_id"]
 
     def image_arch_for_size(self, instance_type: str) -> str:

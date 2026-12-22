@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from coder_workspace.guests import GUESTS
+
 IMAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.:-]{0,127}$")
 SPEC_DIRS = {".coder-images", "profiles", "images"}
@@ -47,13 +49,13 @@ def infer_project_name(spec_path: Path) -> str:
     return _slug(candidate)
 
 
-def load_spec(path: str | Path, *, default_disk_gb: int = 50, base_image_id: str = "") -> dict:
+def load_spec(path: str | Path, *, default_disk_gb: int = 50, base_image_key: str = "") -> dict:
     """Load, validate, auto-scope, and hash an image specification file."""
     spec_path = Path(path).resolve()
     raw = json.loads(spec_path.read_text())
     if raw.get("version", 1) != 1:
         raise ValueError("Image spec requires version: 1")
-    allowed_keys = {"version", "project", "name", "arch", "disk_gb", "packages", "setup_script", "commands"}
+    allowed_keys = {"version", "project", "name", "os", "arch", "disk_gb", "packages", "setup_script", "commands"}
     unknown = set(raw) - allowed_keys
     if unknown:
         raise ValueError("Unknown image spec keys: " + ", ".join(sorted(unknown)))
@@ -68,6 +70,11 @@ def load_spec(path: str | Path, *, default_disk_gb: int = 50, base_image_id: str
     if arch not in ("amd64", "arm64"):
         raise ValueError("Image arch must be 'amd64' or 'arm64'")
 
+    guest_os = raw.get("os", "linux")
+    if guest_os not in GUESTS:
+        raise ValueError("Image os must be one of: " + ", ".join(sorted(GUESTS)))
+    default_disk_gb = max(default_disk_gb, GUESTS[guest_os].min_disk_gb)
+
     disk_gb = int(raw.get("disk_gb", default_disk_gb))
     if not (30 <= disk_gb <= 100):
         raise ValueError("Image disk_gb must be between 30 and 100")
@@ -75,7 +82,7 @@ def load_spec(path: str | Path, *, default_disk_gb: int = 50, base_image_id: str
     packages = list(raw.get("packages", []))
     for pkg in packages:
         if not isinstance(pkg, str) or not PACKAGE_RE.fullmatch(pkg):
-            raise ValueError(f"Invalid apt package name in image spec: {pkg!r}")
+            raise ValueError(f"Invalid package name in image spec: {pkg!r}")
 
     commands = list(raw.get("commands", []))
     if any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):
@@ -109,11 +116,14 @@ def load_spec(path: str | Path, *, default_disk_gb: int = 50, base_image_id: str
         "packages": packages,
         "commands": commands,
         "setup_script_sha256": hashlib.sha256(script_text.encode()).hexdigest() if script_text else "",
-        **({"base_image_id": base_image_id} if base_image_id else {}),
+        # Keys added later appear only when set, which keeps the hashes of existing images.
+        **({"base_image_id": base_image_key} if base_image_key else {}),
+        **({"os": guest_os} if guest_os != "linux" else {}),
     }
     image_hash = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()[:16]
     return {
         **canonical,
+        "os": guest_os,
         "project": project,
         "spec_path": str(spec_path),
         "setup_script_text": script_text,

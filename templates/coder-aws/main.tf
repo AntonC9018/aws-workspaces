@@ -44,6 +44,7 @@ data "coder_parameter" "keep_workspace" {
   mutable      = false
 }
 locals {
+  windows       = data.coder_parameter.os.value == "windows"
   workspace_url = "${var.coder_url}/@${data.coder_workspace_owner.me.name}/${data.coder_workspace.me.name}"
   origin_tags = merge({
     CreatedVia        = "Coder"
@@ -78,10 +79,26 @@ data "coder_parameter" "disk_gb" {
   }
 }
 
+data "coder_parameter" "os" {
+  name         = "os"
+  display_name = "Operating system"
+  type         = "string"
+  default      = "linux"
+  mutable      = false
+  option {
+    name  = "Ubuntu 24.04"
+    value = "linux"
+  }
+  option {
+    name  = "Windows Server 2025"
+    value = "windows"
+  }
+}
+
 data "coder_parameter" "image_id" {
   name         = "image_id"
   display_name = "Custom private AMI ID"
-  description  = "Optional private AMI ID (blank uses the base Ubuntu 24.04 image)."
+  description  = "Private AMI ID, or blank for base Ubuntu 24.04. Windows needs the ID that coder-aws create --os windows selects."
   type         = "string"
   default      = ""
   mutable      = false
@@ -115,7 +132,9 @@ data "coder_parameter" "instance_type" {
   }
 }
 
+# EC2 rejects Ed25519 key pairs for Windows, whose bootstrap installs the key itself.
 resource "aws_key_pair" "workspace" {
+  count           = local.windows ? 0 : 1
   key_name_prefix = "coder-${data.coder_workspace.me.id}-"
   public_key      = var.ssh_public_key
   tags            = merge(local.origin_tags, { ManagedBy = var.managed_by })
@@ -146,7 +165,7 @@ resource "aws_security_group" "workspace" {
 
 resource "coder_agent" "dev" {
   arch = "amd64"
-  os   = "linux"
+  os   = data.coder_parameter.os.value
   auth = "aws-instance-identity"
   metadata {
     key          = "memory"
@@ -158,7 +177,7 @@ resource "coder_agent" "dev" {
   metadata {
     key          = "disk"
     display_name = "Disk"
-    script       = "coder stat disk --path /home/ubuntu"
+    script       = "coder stat disk --path ${local.windows ? "C:/" : "/home/ubuntu"}"
     interval     = 60
     timeout      = 2
   }
@@ -170,7 +189,7 @@ resource "aws_instance" "workspace" {
   instance_type                        = data.coder_parameter.instance_type.value
   subnet_id                            = sort(data.aws_subnets.default.ids)[0]
   associate_public_ip_address          = true
-  key_name                             = aws_key_pair.workspace.key_name
+  key_name                             = one(aws_key_pair.workspace[*].key_name)
   vpc_security_group_ids               = [aws_security_group.workspace.id]
   instance_initiated_shutdown_behavior = "stop"
   metadata_options {
@@ -190,46 +209,7 @@ resource "aws_instance" "workspace" {
     WorkspaceId   = data.coder_workspace.me.id
     WorkspaceName = data.coder_workspace.me.name
   })
-  user_data_base64 = base64gzip("#cloud-config\n${jsonencode({
-    package_update = true
-    packages       = ["git", "rsync", "curl", "python3", "zsh"]
-    write_files = [
-      { path = "/usr/local/bin/workspace-lease", permissions = "0755", content = file("${path.module}/workspace_lease.py") },
-      { path = "/usr/local/bin/workspace-job", permissions = "0755", content = file("${path.module}/workspace_job.py") },
-      { path = "/usr/local/bin/workspace-transfer", permissions = "0755", content = file("${path.module}/workspace_transfer.py") },
-      { path = "/usr/local/bin/workspace-github-credential", permissions = "0755", content = file("${path.module}/github_credential.py") },
-      { path = "/etc/profile.d/agent-git.sh", content = file("${path.module}/agent-env.sh") },
-      { path = "/home/ubuntu/.gitconfig", owner = "ubuntu:ubuntu", defer = true, content = "[user]\n\tname = ${var.agent_name}\n\temail = ${var.agent_email}\n[credential \"https://github.com\"]\n\thelper = /usr/local/bin/workspace-github-credential\n\tuseHttpPath = true\n[pull]\n\trebase = true\n[push]\n\tautoSetupRemote = true\n" },
-      { path = "/etc/systemd/system/coder-workspace.service", content = <<-UNIT
-        [Unit]
-        Description=Coder workspace agent
-        After=network-online.target cloud-final.service
-        [Service]
-        User=ubuntu
-        Environment=HOME=/home/ubuntu AGENT=1 BASH_ENV=/etc/profile.d/agent-git.sh
-        ExecStart=/bin/bash /opt/coder-agent.sh
-        Restart=always
-        RestartSec=5
-        [Install]
-        WantedBy=multi-user.target
-        UNIT
-      },
-      { path = "/opt/coder-agent.sh", permissions = "0755", content = replace(coder_agent.dev.init_script, var.coder_url, "http://127.0.0.1:7080") },
-      { path = "/etc/systemd/system/coder-lease-boot.service", content = "[Unit]\nDescription=Grant startup workspace lease before lease timer ticks\nBefore=coder-lease.timer\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/workspace-lease hold 600 --owner boot\n[Install]\nWantedBy=multi-user.target\n" },
-      { path = "/etc/systemd/system/coder-lease.service", content = "[Service]\nType=oneshot\nExecStart=/usr/local/bin/workspace-lease tick\n" },
-      { path = "/etc/systemd/system/coder-lease.timer", content = "[Timer]\nOnBootSec=30\nOnUnitActiveSec=15\n[Install]\nWantedBy=timers.target\n" },
-      { path = "/var/lib/cloud/scripts/per-boot/coder-lease", permissions = "0755", content = "#!/bin/sh\n/usr/local/bin/workspace-lease hold 600 --owner boot\n" },
-      { path = "/etc/needrestart/conf.d/90-coder-workspace.conf", permissions = "0644", content = "# Keep apt/needrestart from restarting detached Coder jobs or dropping active Coder sessions.\n$nrconf{override_rc}{qr(^coder-job-)} = 0;\n$nrconf{override_rc}{qr(^coder-workspace(\\.service)?$)} = 0;\n" },
-    ]
-    runcmd = [
-      "mkdir -p /home/ubuntu/projects; chown ubuntu:ubuntu /home/ubuntu/projects",
-      "/usr/local/bin/workspace-lease hold 600 --owner boot",
-      "systemctl daemon-reload",
-      "systemctl enable coder-lease-boot.service",
-      "systemctl enable --now coder-lease.timer",
-      "systemctl enable coder-workspace.service; systemctl start --no-block coder-workspace.service",
-    ]
-  })}")
+  user_data_base64 = local.windows ? base64encode(local.windows_user_data) : local.linux_user_data
   tags = merge(local.origin_tags, {
     Name           = "coder-${data.coder_workspace.me.name}"
     ManagedBy      = var.managed_by
@@ -237,9 +217,21 @@ resource "aws_instance" "workspace" {
     WorkspaceName  = data.coder_workspace.me.name
     OwnerId        = data.coder_workspace_owner.me.id
     KeepWorkspace  = data.coder_parameter.keep_workspace.value
-    LeaseExpiresAt = timeadd(timestamp(), "15m")
+    LeaseExpiresAt = timeadd(timestamp(), local.windows ? "25m" : "15m")
   })
   lifecycle {
+    precondition {
+      condition     = !local.windows || data.coder_parameter.image_id.value != ""
+      error_message = "Create Windows workspaces with: coder-aws create NAME --os windows"
+    }
+    precondition {
+      condition     = !local.windows || data.coder_parameter.instance_type.value != "t3.small"
+      error_message = "Windows needs at least 4 GiB of memory."
+    }
+    precondition {
+      condition     = length(local.windows_user_data) <= 16384
+      error_message = "The Windows bootstrap exceeds the 16 KiB EC2 user data limit."
+    }
     # Explicit start/stop reconciliations refresh the startup allowance.
     # EC2 reports this false while stopped; it must not cause replacement.
     ignore_changes = [

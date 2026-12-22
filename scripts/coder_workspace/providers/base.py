@@ -55,6 +55,7 @@ class Provider:
     instance_types: tuple[str, ...]
     filter_hint: str
     template_env_var: str
+    guest_systems: tuple[str, ...] = ("linux",)
 
     def setup(self, *, bootstrap: bool = False) -> None:
         raise NotImplementedError
@@ -98,8 +99,12 @@ class Provider:
     def default_builder_type(self, arch: str) -> str:
         raise NotImplementedError
 
-    def base_image_id(self, arch: str) -> str:
+    def base_image_id(self, arch: str, guest_os: str = "linux") -> str:
         raise NotImplementedError
+
+    def base_image_key(self, arch: str, guest_os: str = "linux") -> str:
+        """Identity of the base image for baked-image hashes; a change makes bake-image rebuild."""
+        return self.base_image_id(arch, guest_os)
 
     def image_arch_for_size(self, instance_type: str) -> str:
         return "amd64"

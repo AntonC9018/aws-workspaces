@@ -513,10 +513,10 @@ def list_images_cmd(providers: list[Provider], *, as_json: bool = False) -> None
     if not rows:
         print("No private baked images.")
         return
-    print(f"{'NAME':30} {'PROV':4} {'ARCH':5} {'DISK':5} {'STATE':12} {'HASH':10} {'ID'}")
+    print(f"{'NAME':30} {'PROV':4} {'OS':7} {'ARCH':5} {'DISK':5} {'STATE':12} {'HASH':10} {'ID'}")
     for row in rows:
         disk = f"{row['disk_gb']}G" if row.get("disk_gb") else "-"
-        print(f"{row['name']:30} {row['provider']:4} {row['arch']:5} {disk:5} "
+        print(f"{row['name']:30} {row['provider']:4} {row.get('os', 'linux'):7} {row['arch']:5} {disk:5} "
               f"{row.get('state', 'available'):12} {row['hash'][:10]:10} {row['id']}")
 
 
@@ -529,15 +529,58 @@ def _reap_process(process: subprocess.Popen) -> None:
         process.wait()
 
 
+def minimum_disk_gb(provider: Provider, guest_type: type[Guest]) -> int:
+    return max(50 if provider.name == "oci" else 30, guest_type.min_disk_gb)
+
+
+def check_guest_size(guest_type: type[Guest], instance_type: str) -> None:
+    if instance_type in guest_type.unsupported_instance_types:
+        raise RuntimeError(f"{instance_type} is too small for {guest_type.name}; "
+                           f"use {guest_type.default_instance_type} or larger")
+
+
+def create_workspace(provider: Provider, name: str, *, guest_os: str, instance_type: str, disk_gb: int,
+                     image_id: str = "", keep: bool = False, origin: dict[str, str] | None = None) -> None:
+    """Build a workspace from the published template, without waiting for its first boot."""
+    if guest_os != "linux" and not image_id:
+        image_id = provider.base_image_id(provider.image_arch_for_size(instance_type), guest_os)
+    parameters = {
+        "instance_type": instance_type,
+        "disk_gb": str(disk_gb),
+        "image_id": image_id,
+        "keep_workspace": "true" if keep else "false",
+        **(origin or {"t3_thread_id": "", "t3_thread_url": ""}),
+        # Templates for a single operating system have no such parameter.
+        **({"os": guest_os} if guest_os != "linux" else {}),
+    }
+    command = ["coder", "create", name, "--template", provider.template_name, "--yes",
+               "--automatic-updates", "always"]
+    for key, value in parameters.items():
+        command.extend(["--parameter", f"{key}={value}"])
+    log = STATE / (name + "-build.log")
+    with log.open("w") as output:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            process.wait(timeout=420)
+        except subprocess.TimeoutExpired:
+            _reap_process(process)
+            raise RuntimeError(f"Coder build timed out; see {log}")
+    if process.returncode:
+        tail = "\n".join(log.read_text(errors="replace").splitlines()[-20:])
+        raise RuntimeError(f"Coder build failed; see {log}\n{tail}")
+
+
 def bake_image(provider: Provider, settings: dict, *, spec_path: str,
                instance_type: str | None = None, timeout: int = 2400, force: bool = False) -> dict:
     if timeout <= 0:
         raise ValueError("bake-image --timeout must be positive")
-    min_gb = 50 if provider.name == "oci" else 30
-    pre = image_specs.load_spec(spec_path, default_disk_gb=min_gb)
-    raw_base = provider.base_image_id(pre["arch"]) if hasattr(provider, "base_image_id") else ""
-    base_id = raw_base if isinstance(raw_base, str) else ""
-    spec = image_specs.load_spec(spec_path, default_disk_gb=min_gb, base_image_id=base_id)
+    pre = image_specs.load_spec(spec_path)
+    guest_type = GUESTS[pre["os"]]
+    if guest_type.name not in provider.guest_systems:
+        raise RuntimeError(f"{provider.name.upper()} workers do not support {guest_type.name}")
+    min_gb = minimum_disk_gb(provider, guest_type)
+    spec = image_specs.load_spec(spec_path, default_disk_gb=min_gb,
+                                 base_image_key=provider.base_image_key(pre["arch"], guest_type.name))
     disk_gb = max(min_gb, spec["disk_gb"])
     existing = provider.list_images()
     same_name = [img for img in existing if img["name"] == spec["name"] and img.get("arch", spec["arch"]) == spec["arch"]]
@@ -553,36 +596,17 @@ def bake_image(provider: Provider, settings: dict, *, spec_path: str,
             raise RuntimeError(f"Spec arch {spec['arch']} does not match OCI builder size {size}")
     elif spec["arch"] != "amd64":
         raise RuntimeError("AWS template supports amd64 images only")
+    check_guest_size(guest_type, size)
     provider.assert_guard(instance_type=size, check_create=True, disk_gb=disk_gb)
 
     builder = f"bake-{spec['hash'][:8]}-{uuid.uuid4().hex[:4]}"
-    command = [
-        "coder", "create", builder, "--template", provider.template_name, "--yes",
-        "--automatic-updates", "always",
-        "--parameter", "instance_type=" + size,
-        "--parameter", "disk_gb=" + str(disk_gb),
-        "--parameter", "image_id=",
-        "--parameter", "keep_workspace=false",
-        "--parameter", "t3_thread_id=",
-        "--parameter", "t3_thread_url=",
-    ]
-    log = STATE / (builder + "-build.log")
     owner = api("users/me")["id"]
     failed = True
     with (STATE / (builder + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             print(f"Baking private {provider.name.upper()} image {spec['name']} ({spec['hash']}) on {builder} ({size}, {disk_gb} GiB)...", flush=True)
-            with log.open("w") as output:
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-                try:
-                    process.wait(timeout=420)
-                except subprocess.TimeoutExpired:
-                    _reap_process(process)
-                    raise RuntimeError(f"Builder creation timed out; see {log}")
-            if process.returncode:
-                tail = "\n".join(log.read_text(errors="replace").splitlines()[-20:])
-                raise RuntimeError(f"Builder creation failed; see {log}\n{tail}")
+            create_workspace(provider, builder, guest_os=guest_type.name, instance_type=size, disk_gb=disk_gb)
             machine = connect(provider, builder)
             acquire_lease(provider, machine, timeout + 600, owner="op:bake")
             guest = guest_for(machine)
@@ -746,12 +770,13 @@ def wait_for_job(provider: Provider, name: str, machine: Instance, *,
     if record is None:
         print(f"{name}: no job records found")
         return 0
+    # A record without a status belongs to a job whose supervisor was killed.
     code = record.get("exit_status")
     status_label = "timed out" if record.get("timed_out") else f"exit {code}"
     print(f"{name}: job {record.get('job', '?')} finished ({status_label})", flush=True)
     if output:
         print(output, flush=True)
-    return int(code) if isinstance(code, int) else 0
+    return code if isinstance(code, int) else 1
 
 
 def cleanup_local_state(name: str, *, instance_id: str | None = None,
@@ -1037,7 +1062,8 @@ def reconcile(settings: dict, providers: list[Provider] | None = None) -> None:
             stamp.write_text(str(now_ts))
 
 
-def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ...], default_size: str):
+def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ...], default_size: str,
+                 guest_systems: tuple[str, ...]):
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Private Coder cloud workers with bounded leases and automatic stale cleanup. Default timeout: 300s.",
@@ -1095,7 +1121,10 @@ def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ..
             command.add_argument("--timeout", type=int, default=300, help="Finite timeout in seconds; default 300")
         if action == "create":
             command.add_argument("--manifest")
-            command.add_argument("--instance-type", default=default_size, choices=list(instance_types))
+            command.add_argument("--os", choices=guest_systems,
+                                 help="Worker operating system (default: the image's, or linux)")
+            command.add_argument("--instance-type", choices=list(instance_types),
+                                 help=f"Machine size (default: {default_size}, or a larger one the system needs)")
             command.add_argument("--disk-gb", type=int, default=None, help="Root disk size in GiB (AWS: 30-100, OCI: 50-100)")
             command.add_argument("--image", help="Private baked image name or cloud ID (see images)")
             command.add_argument("--keep", action="store_true", help="Exempt from automatic stopped-workspace deletion")
@@ -1138,7 +1167,7 @@ def main(default_provider: str = "aws", prog: str | None = None) -> int:
             selected_provider = token.split("=", 1)[1]
     proto = AwsProvider if selected_provider == "aws" else OciProvider
     parser = build_parser(prog or f"coder-{selected_provider}", selected_provider,
-                          proto.instance_types, proto.default_instance_type)
+                          proto.instance_types, proto.default_instance_type, proto.guest_systems)
     separator = cli.index("--") if "--" in cli else len(cli)
     job_command = cli[separator + 1:]
     args = parser.parse_args(cli[:separator])
@@ -1268,47 +1297,25 @@ def _run_locked_action(args, provider: Provider, settings: dict, origin: dict | 
 
     if args.action in ("create", "resume"):
         if args.action == "create":
-            min_gb = 50 if provider.name == "oci" else 30
-            resolved_image = ""
-            image_min_gb = min_gb
-            if args.image:
-                image_info = provider.resolve_image_info(args.image)
-                resolved_image = image_info["id"]
-                size_arch = provider.image_arch_for_size(args.instance_type)
-                if image_info.get("arch") and image_info["arch"] != size_arch:
-                    raise RuntimeError(
-                        f"Image {args.image} is {image_info['arch']}, incompatible with "
-                        f"--instance-type {args.instance_type} ({size_arch})"
-                    )
-                if image_info.get("disk_gb"):
-                    image_min_gb = max(min_gb, int(image_info["disk_gb"]))
-            disk_gb = image_min_gb if args.disk_gb is None else args.disk_gb
+            image_info = provider.resolve_image_info(args.image) if args.image else {}
+            image_os = image_info.get("os", "linux") if image_info else None
+            if args.os and image_os and args.os != image_os:
+                raise RuntimeError(f"Image {args.image} is {image_os}, not {args.os}")
+            guest_type = GUESTS[args.os or image_os or "linux"]
+            size = args.instance_type or guest_type.default_instance_type or provider.default_instance_type
+            check_guest_size(guest_type, size)
+            size_arch = provider.image_arch_for_size(size)
+            if image_info.get("arch") and image_info["arch"] != size_arch:
+                raise RuntimeError(f"Image {args.image} is {image_info['arch']}, incompatible with "
+                                   f"--instance-type {size} ({size_arch})")
+            min_gb = max(minimum_disk_gb(provider, guest_type), int(image_info.get("disk_gb") or 0))
+            disk_gb = min_gb if args.disk_gb is None else args.disk_gb
             if not (min_gb <= disk_gb <= 100):
-                parser.error(f"--disk-gb for {provider.name} must be between {min_gb} and 100")
-            if disk_gb < image_min_gb:
-                parser.error(f"--disk-gb ({disk_gb}) must be at least image size ({image_min_gb} GiB)")
-            provider.assert_guard(instance_type=args.instance_type, check_create=True, disk_gb=disk_gb)
-            command = [
-                "coder", "create", args.workspace, "--template", provider.template_name, "--yes",
-                "--automatic-updates", "always",
-                "--parameter", "instance_type=" + args.instance_type,
-                "--parameter", "disk_gb=" + str(disk_gb),
-                "--parameter", "image_id=" + resolved_image,
-                "--parameter", "keep_workspace=" + ("true" if args.keep else "false"),
-            ]
-            for key, value in origin.items():
-                command.extend(["--parameter", key + "=" + value])
-            log = STATE / (args.workspace + "-build.log")
-            with log.open("w") as output:
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-                try:
-                    process.wait(timeout=420)
-                except subprocess.TimeoutExpired:
-                    _reap_process(process)
-                    raise RuntimeError(f"Coder build timed out; see {log}")
-            if process.returncode:
-                tail = "\n".join(log.read_text(errors="replace").splitlines()[-20:])
-                raise RuntimeError(f"Coder build failed; see {log}\n{tail}")
+                parser.error(f"--disk-gb must be between {min_gb} and 100 for this {guest_type.name} "
+                             f"{provider.name} {'image' if args.image else 'worker'}")
+            provider.assert_guard(instance_type=size, check_create=True, disk_gb=disk_gb)
+            create_workspace(provider, args.workspace, guest_os=guest_type.name, instance_type=size,
+                             disk_gb=disk_gb, image_id=image_info.get("id", ""), keep=args.keep, origin=origin)
             show_links(args.workspace, settings, provider.filter_hint)
             connect(provider, args.workspace)
             if args.manifest:

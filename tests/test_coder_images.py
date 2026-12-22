@@ -58,6 +58,8 @@ class ImageSpecTests(unittest.TestCase):
             from coder_workspace.providers import Provider
             prov = Mock(spec=Provider)
             prov.name = "oci"
+            prov.guest_systems = ("linux",)
+            prov.base_image_key.return_value = ""
             prov.list_images.return_value = [{"id": "ocid1.image.existing", "name": loaded["name"], "hash": loaded["hash"]}]
             result = controller.bake_image(prov, {}, spec_path=str(spec_file))
             self.assertEqual(result["id"], "ocid1.image.existing")

@@ -684,7 +684,7 @@ class ControllerTests(unittest.TestCase):
     def test_templates_and_bootstrap_exclude_coder_services_from_needrestart(self):
         import gzip
         root = Path(__file__).resolve().parents[1]
-        for rel in ("templates/coder-aws/main.tf", "templates/coder-oci/main.tf"):
+        for rel in ("templates/coder-aws/linux.tf", "templates/coder-oci/main.tf"):
             content = (root / rel).read_text()
             self.assertIn("/etc/needrestart/conf.d/90-coder-workspace.conf", content)
             self.assertIn("override_rc", content)

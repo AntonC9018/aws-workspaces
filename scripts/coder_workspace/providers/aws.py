@@ -17,6 +17,8 @@ from .base import Instance, Provider
 AUTH_FILE = Path.home() / ".aws/coder-workspaces.credentials"
 AWS_GUARD_LOCKDOWN: Path | None = None
 INSTANCE_TYPES = ("t3.small", "c7i-flex.large", "m7i-flex.large", "c7i-flex.xlarge", "m7i-flex.xlarge")
+# AWS withdraws Windows images a few months after replacing them, so their IDs cannot be pinned.
+WINDOWS_IMAGE_NAME = "Windows_Server-2025-English-Full-Base"
 AMI_ID_RE = re.compile(r"^ami-[0-9a-f]+$")
 
 
@@ -35,6 +37,11 @@ def _normalize_state(raw_state: str) -> str:
     return "starting" if raw_state == "pending" else raw_state
 
 
+def _guest_os(raw: dict) -> str:
+    """EC2 reports a platform for Windows instances and images only."""
+    return "windows" if raw.get("Platform", "").lower() == "windows" else "linux"
+
+
 def _to_instance(raw: dict) -> Instance:
     tags = {item["Key"]: item["Value"] for item in raw.get("Tags", [])}
     return Instance(
@@ -46,6 +53,7 @@ def _to_instance(raw: dict) -> Instance:
         provider="aws",
         tags=tags,
         raw=raw,
+        guest_os=_guest_os(raw),
     )
 
 
@@ -78,6 +86,9 @@ def controller_policy(settings: dict, account: str, subnets: dict) -> dict:
             *[prefix + "subnet/" + subnet for subnet in subnets["ids"]]]},
         {"Effect": "Allow", "Action": "ec2:RunInstances",
          "Resource": f"arn:aws:ec2:{region}::image/*", "Condition": tagged},
+        # Windows base images are replaced monthly, so allow Amazon's rather than one ID.
+        {"Effect": "Allow", "Action": "ec2:RunInstances",
+         "Resource": f"arn:aws:ec2:{region}::image/*", "Condition": {"StringEquals": {"ec2:Owner": "amazon"}}},
         {"Effect": "Allow", "Action": "ec2:RunInstances", "Resource": [
             prefix + "security-group/*", prefix + "key-pair/*"], "Condition": tagged},
         {"Effect": "Allow", "Action": "ec2:CreateImage",
@@ -115,6 +126,7 @@ class AwsProvider(Provider):
     instance_types = INSTANCE_TYPES
     filter_hint = "AWS filter: tag:CreatedVia=Coder; Coder filter: template:aws-private"
     template_env_var = "CODER_AWS_TEMPLATE"
+    guest_systems = ("linux", "windows")
 
     def __init__(self, settings: dict, *, session=None, bootstrap: bool = False):
         self.settings = settings
@@ -374,8 +386,20 @@ class AwsProvider(Provider):
             raise RuntimeError("AWS template supports amd64 images only (use coder-oci for arm64)")
         return "m7i-flex.xlarge"
 
-    def base_image_id(self, arch: str) -> str:
-        return self.settings["ami_id"]
+    def base_image_id(self, arch: str, guest_os: str = "linux") -> str:
+        if guest_os == "linux":
+            return self.settings["ami_id"]
+        images = self.session.client("ec2").describe_images(Owners=["amazon"], Filters=[
+            {"Name": "name", "Values": [WINDOWS_IMAGE_NAME + "-*"]},
+            {"Name": "state", "Values": ["available"]},
+        ])["Images"]
+        if not images:
+            raise RuntimeError(f"Amazon publishes no {WINDOWS_IMAGE_NAME} image in {self.region}")
+        return max(images, key=lambda image: image["CreationDate"])["ImageId"]
+
+    def base_image_key(self, arch: str, guest_os: str = "linux") -> str:
+        # A new monthly image must not invalidate every baked image; use bake-image --force to refresh.
+        return self.settings["ami_id"] if guest_os == "linux" else WINDOWS_IMAGE_NAME
 
     def list_images(self, *, include_pending: bool = False) -> list[dict]:
         ec2 = self.session.client("ec2")
@@ -399,6 +423,7 @@ class AwsProvider(Provider):
                 "name": tags.get("ImageName", img.get("Name", "")),
                 "hash": tags.get("ImageHash", ""),
                 "arch": tags.get("ImageArch", "amd64"),
+                "os": _guest_os(img),
                 "disk_gb": disk_gb,
                 "state": state,
                 "created": img.get("CreationDate", ""),
@@ -412,7 +437,13 @@ class AwsProvider(Provider):
             if not AMI_ID_RE.fullmatch(ref):
                 raise RuntimeError(f"Invalid AWS AMI ID: {ref}")
             owned = [img for img in self.list_images() if img["id"] == ref]
-            return owned[0] if owned else {"id": ref, "name": ref, "arch": "amd64", "disk_gb": None, "provider": "aws"}
+            if owned:
+                return owned[0]
+            found = self.session.client("ec2").describe_images(ImageIds=[ref])["Images"]
+            if not found:
+                raise RuntimeError(f"AWS image not found: {ref}")
+            return {"id": ref, "name": ref, "arch": "amd64", "os": _guest_os(found[0]), "disk_gb": None,
+                    "provider": "aws"}
         matches = [img for img in self.list_images() if img["name"] == ref]
         if not matches:
             raise RuntimeError(f"Private AWS image not found: {ref} (run coder-aws images)")
