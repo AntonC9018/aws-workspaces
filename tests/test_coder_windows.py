@@ -2,6 +2,7 @@ import base64
 import gzip
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from coder_workspace import controller, images, unity
 from coder_workspace.guests import WindowsGuest
 from coder_workspace.providers import AwsProvider, Instance
 from coder_workspace.providers.aws import controller_policy
+from coder_workspace.providers.oci import OciProvider
 from coder_workspace.settings import load as load_settings
 
 
@@ -130,10 +132,25 @@ class WindowsProvisioningTests(unittest.TestCase):
         self.assertIn("image_id=ami-new", command)
         self.assertEqual(ec2.describe_images.call_args.kwargs["Owners"], ["amazon"])
 
-    def test_linux_workspaces_keep_their_parameters(self):
-        command = self.create(provider=aws(), name="lin", guest_os="linux", instance_type="t3.small")
-        self.assertIn("image_id=", command)
-        self.assertFalse([item for item in command if item.startswith("os=")])
+    def test_create_sets_every_template_parameter_so_coder_never_prompts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oci = OciProvider(load_settings(Path("/nonexistent/config.json")), state_dir=Path(directory), clients={})
+            for provider, template in ((aws(), "coder-aws"), (oci, "coder-oci")):
+                with self.subTest(provider=provider.name):
+                    command = self.create(provider=provider, name="lin", guest_os="linux",
+                                          instance_type=provider.default_instance_type)
+                    passed = {command[index + 1].partition("=")[0]
+                              for index, item in enumerate(command) if item == "--parameter"}
+                    source = (ROOT / "templates" / template / "main.tf").read_text()
+                    declared = set(re.findall(r'^data "coder_parameter" "(\w+)"', source, re.MULTILINE))
+                    self.assertEqual(passed, declared)
+
+    def test_create_rejects_a_system_the_provider_lacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oci = OciProvider(load_settings(Path("/nonexistent/config.json")), state_dir=Path(directory), clients={})
+            with self.assertRaisesRegex(RuntimeError, "OCI workers do not support windows"):
+                controller.create_workspace(oci, "win", guest_os="windows", instance_type="a1-2c-12g",
+                                            disk_gb=50, image_id="ocid1.image.demo")
 
     def test_rejects_sizes_that_cannot_run_windows(self):
         with self.assertRaisesRegex(RuntimeError, "m7i-flex.large"):

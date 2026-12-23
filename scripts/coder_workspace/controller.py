@@ -542,6 +542,8 @@ def check_guest_size(guest_type: type[Guest], instance_type: str) -> None:
 def create_workspace(provider: Provider, name: str, *, guest_os: str, instance_type: str, disk_gb: int,
                      image_id: str = "", keep: bool = False, origin: dict[str, str] | None = None) -> None:
     """Build a workspace from the published template, without waiting for its first boot."""
+    if guest_os not in provider.guest_systems:
+        raise RuntimeError(f"{provider.name.upper()} workers do not support {guest_os}")
     if guest_os != "linux" and not image_id:
         image_id = provider.base_image_id(provider.image_arch_for_size(instance_type), guest_os)
     parameters = {
@@ -550,8 +552,9 @@ def create_workspace(provider: Provider, name: str, *, guest_os: str, instance_t
         "image_id": image_id,
         "keep_workspace": "true" if keep else "false",
         **(origin or {"t3_thread_id": "", "t3_thread_url": ""}),
-        # Templates for a single operating system have no such parameter.
-        **({"os": guest_os} if guest_os != "linux" else {}),
+        # Templates for a single operating system have no such parameter. The others need it even for
+        # the default system, because Coder prompts for every omitted parameter.
+        **({"os": guest_os} if len(provider.guest_systems) > 1 else {}),
     }
     command = ["coder", "create", name, "--template", provider.template_name, "--yes",
                "--automatic-updates", "always"]
