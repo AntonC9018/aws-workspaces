@@ -38,6 +38,10 @@ Also: `status`, `wait`, `logs`, `extend`, `hold`, `stop`, `resume`, `connect`,
   takes no `--timeout` (follow with `hold`). SSH/editors do not renew leases.
 - T3 tasks: pass `--thread-id` from `t3_thread_configure` (never `CODEX_THREAD_ID`); include
   printed Coder link in reply; never use PR-linking tools; never overwrite a reused worker's thread.
+- Once a project has a worker, run its lint, typecheck, tests and builds there, not on this machine.
+- Follow a job with one `wait`; never loop `logs` or `status`. Reuse a running worker: creating and
+  deleting each run Terraform on this machine. After `VcpuLimitExceeded`, retry only once
+  capacity frees up; never delete another thread's worker.
 - Keep AWS/GitHub/Unity keys local.
 
 ## References (load only when needed)
