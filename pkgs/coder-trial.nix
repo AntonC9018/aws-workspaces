@@ -1,4 +1,4 @@
-{ writeShellApplication, writeShellScript, writeTextDir, coder, postgresql_16, systemd, coreutils, curl, awscli2, coder-aws, tailscale, python3 }:
+{ writeShellApplication, writeShellScript, writeText, writeTextDir, coder, postgresql_16, systemd, coreutils, curl, awscli2, coder-aws, tailscale, python3 }:
 let
   postgres = postgresql_16;
   startServer = writeShellScript "coder-trial-start-server" ''
@@ -9,13 +9,21 @@ let
     export CODER_DISABLE_SESSION_EXPIRY_REFRESH=false
     exec ${coder}/bin/coder --global-config "$HOME/.local/state/coder-trial/server" server --cache-dir "$HOME/.cache/coder-trial"
   '';
+  staticCredentials = writeText "coder-static-credentials.py" ''
+    import configparser, json, sys
+    config = configparser.RawConfigParser()
+    with open(sys.argv[1]) as file:
+        config.read_file(file)
+    key = config["coder-workspaces"]
+    print(json.dumps({"Version": 1, "AccessKeyId": key["aws_access_key_id"],
+                      "SecretAccessKey": key["aws_secret_access_key"]}))
+  '';
   awsCredentials = writeShellScript "coder-aws-credentials" ''
-    region="$(${python3}/bin/python3 ${../scripts/coder_workspace/settings.py} region)"
+    # Terraform runs this at every provider start, so avoid starting the AWS CLI for the static key.
     if [ -f "$HOME/.aws/coder-workspaces.credentials" ]; then
-      exec ${coreutils}/bin/env -u AWS_PROFILE AWS_CONFIG_FILE=/dev/null \
-        AWS_SHARED_CREDENTIALS_FILE="$HOME/.aws/coder-workspaces.credentials" \
-        ${awscli2}/bin/aws --region "$region" configure export-credentials --profile coder-workspaces --format process
+      exec ${python3}/bin/python3 -I -S ${staticCredentials} "$HOME/.aws/coder-workspaces.credentials"
     fi
+    region="$(${python3}/bin/python3 ${../scripts/coder_workspace/settings.py} region)"
     exec ${coreutils}/bin/env -u AWS_PROFILE -u AWS_CONFIG_FILE \
       ${awscli2}/bin/aws --region "$region" configure export-credentials --profile default --format process
   '';
@@ -96,8 +104,12 @@ let
     KillSignal=SIGINT
     UMask=0077
     NoNewPrivileges=true
-    MemoryHigh=768M
-    MemoryMax=1536M
+    # Page cache counts too: the AWS provider binary alone is over 800 MB, and evicting it makes every
+    # Terraform step read it again.
+    MemoryHigh=2G
+    MemoryMax=3G
+    # Terraform providers build large short-lived schemas; collect garbage less often.
+    Environment=GOGC=400
   '';
   reconcileUnit = writeTextDir "lib/systemd/user/coder-reconcile.service" ''
     [Unit]
