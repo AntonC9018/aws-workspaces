@@ -7,7 +7,7 @@ let
   controller = ../scripts;
   mkTemplate = tplName: srcDir: runCommand tplName {} ''
     mkdir -p $out
-    cp ${srcDir}/*.tf $out/
+    cp ${../templates/shared}/*.tf ${srcDir}/*.tf $out/
     cp ${../assets/coder/workspace_lease.py} $out/workspace_lease.py
     cp ${../assets/coder/workspace_job.py} $out/workspace_job.py
     cp ${../assets/coder/workspace_windows.py} $out/workspace_windows.py

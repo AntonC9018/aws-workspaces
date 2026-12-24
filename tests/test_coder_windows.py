@@ -142,7 +142,8 @@ class WindowsProvisioningTests(unittest.TestCase):
                 with self.subTest(provider=provider.name):
                     passed = set(self.create(provider=provider, name="lin", guest_os="linux",
                                              instance_type=provider.default_instance_type))
-                    source = (ROOT / "templates" / template / "main.tf").read_text()
+                    source = "".join((ROOT / "templates" / directory).read_text()
+                                     for directory in ("shared/common.tf", template + "/main.tf"))
                     declared = set(re.findall(r'^data "coder_parameter" "(\w+)"', source, re.MULTILINE))
                     self.assertEqual(passed, declared)
 
