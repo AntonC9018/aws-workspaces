@@ -59,6 +59,9 @@ OCI_SHAPES = {
 }
 BOOT_VOLUME_GB = 50
 STATE_DIR = Path.home() / ".local/state/coder-workspaces"
+# Read-only and teardown actions stay available while disabled, so leftovers can be removed.
+CLEANUP_ACTIONS = frozenset({"list", "status", "links", "stop", "keep", "delete", "gc",
+                             "images", "delete-image", "teardown-network"})
 DISABLED_MESSAGE = ("OCI workers are disabled (oci_enabled=false); only list, status, links, stop, keep, "
                     "delete, gc, images, delete-image and teardown-network remain available for cleanup")
 
@@ -81,6 +84,7 @@ class OciProvider(Provider):
     default_instance_type = "a1-2c-12g"
     instance_types = tuple(OCI_SHAPES.keys())
     template_env_var = "CODER_OCI_TEMPLATE"
+    min_disk_gb = BOOT_VOLUME_GB
 
     def __init__(self, settings: dict, *, state_dir: Path | None = None, clients: dict | None = None):
         self.settings = settings
@@ -100,6 +104,17 @@ class OciProvider(Provider):
     @property
     def infra_path(self) -> Path:
         return self.state_dir / "oci-infra.json"
+
+    @property
+    def configured(self) -> bool:
+        return self.infra_path.exists()
+
+    def check_action(self, action: str) -> None:
+        if not self.enabled and action not in CLEANUP_ACTIONS:
+            raise RuntimeError(DISABLED_MESSAGE)
+
+    def configure_auth(self) -> None:
+        raise RuntimeError("OCI uses ~/.oci/config; configure-auth does not apply")
 
     @property
     def config(self) -> dict:

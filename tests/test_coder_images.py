@@ -58,6 +58,7 @@ class ImageSpecTests(unittest.TestCase):
             from coder_workspace.providers import Provider
             prov = Mock(spec=Provider)
             prov.name = "oci"
+            prov.min_disk_gb = 50
             prov.guest_systems = ("linux",)
             prov.base_image_key.return_value = ""
             prov.list_images.return_value = [{"id": "ocid1.image.existing", "name": loaded["name"], "hash": loaded["hash"]}]

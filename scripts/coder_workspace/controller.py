@@ -27,17 +27,13 @@ from coder_workspace import images as image_specs
 from coder_workspace import unity
 from coder_workspace.guests import GUESTS, Guest
 from coder_workspace.guests.base import BRIDGE_PORT
-from coder_workspace.providers import AwsProvider, Instance, OciProvider, Provider
-from coder_workspace.providers import oci as oci_provider
+from coder_workspace.providers import PROVIDERS, AwsProvider, Instance, Provider
 from coder_workspace.settings import load as load_settings
 
 STATE = Path.home() / ".local/state/coder-workspaces"
 CONFIG = Path.home() / ".config/coderv2"
 GC_INTERVAL_SECONDS = 300
 BUILD_TIMEOUT_SECONDS = 420
-# Read-only and teardown actions stay available for a disabled OCI provider so leftovers can be removed.
-OCI_CLEANUP_ACTIONS = frozenset({"list", "status", "links", "stop", "keep", "delete", "gc",
-                                 "images", "delete-image", "teardown-network"})
 
 
 def run(args, **kwargs):
@@ -89,9 +85,7 @@ def notify(summary: str, body: str) -> None:
 def make_provider(name: str, settings: dict, *, bootstrap: bool = False) -> Provider:
     if name == "aws":
         return AwsProvider(settings, bootstrap=bootstrap)
-    if name == "oci":
-        return OciProvider(settings, state_dir=STATE)
-    raise ValueError(f"Unknown provider: {name}")
+    return PROVIDERS[name](settings, state_dir=STATE)
 
 
 def publish(provider: Provider, settings: dict, *, refresh_guard: bool = True) -> None:
@@ -424,7 +418,7 @@ def remember_bridge(name: str, machine: Instance) -> None:
 
 
 def should_connect(workspace: dict, previous: dict, bridge_alive: bool = True,
-                   templates: tuple[str, ...] = ("aws-private", "oci-private")) -> bool:
+                   templates: tuple[str, ...] = tuple(p.template_name for p in PROVIDERS.values())) -> bool:
     build = workspace["latest_build"]
     return (workspace["template_name"] in templates
             and build["status"] == "running"
@@ -536,7 +530,7 @@ def list_images_cmd(providers: list[Provider], *, as_json: bool = False) -> None
 
 
 def minimum_disk_gb(provider: Provider, guest_type: type[Guest]) -> int:
-    return max(50 if provider.name == "oci" else 30, guest_type.min_disk_gb)
+    return max(provider.min_disk_gb, guest_type.min_disk_gb)
 
 
 def check_guest_size(guest_type: type[Guest], instance_type: str) -> None:
@@ -602,12 +596,8 @@ def bake_image(provider: Provider, settings: dict, *, spec_path: str,
             print(f"Image {spec['name']} ({spec['hash']}) already up to date: {exact[0]['id']}")
             return exact[0]
     size = instance_type or provider.default_builder_type(spec["arch"])
-    if provider.name == "oci":
-        is_arm_size = size.startswith("a1-")
-        if (spec["arch"] == "arm64") != is_arm_size:
-            raise RuntimeError(f"Spec arch {spec['arch']} does not match OCI builder size {size}")
-    elif spec["arch"] != "amd64":
-        raise RuntimeError("AWS template supports amd64 images only")
+    if provider.image_arch_for_size(size) != spec["arch"]:
+        raise RuntimeError(f"Spec arch {spec['arch']} does not match {provider.name.upper()} builder size {size}")
     check_guest_size(guest_type, size)
     provider.assert_guard(instance_type=size, check_create=True, disk_gb=disk_gb)
 
@@ -1002,15 +992,12 @@ def bridge_running(record: dict) -> bool:
 
 
 def configured_providers(settings: dict) -> list[Provider]:
-    providers: list[Provider] = [AwsProvider(settings)]
-    oci_provider = OciProvider(settings, state_dir=STATE)
-    if oci_provider.infra_path.exists():
-        providers.append(oci_provider)
-    return providers
+    providers = [make_provider(name, settings) for name in PROVIDERS]
+    return [provider for provider in providers if provider.configured]
 
 
 def reconcile(settings: dict, providers: list[Provider] | None = None) -> None:
-    """Connect each successful dashboard start once, enforce OCI leases, and prune stale stopped workers."""
+    """Connect each successful dashboard start once, enforce leases, and prune stale stopped workers."""
     registry_path = STATE / "dashboard-builds.json"
     registry = json.loads(registry_path.read_text()) if registry_path.exists() else {}
     active_providers = providers if providers is not None else configured_providers(settings)
@@ -1074,14 +1061,13 @@ def reconcile(settings: dict, providers: list[Provider] | None = None) -> None:
             stamp.write_text(str(now_ts))
 
 
-def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ...], default_size: str,
-                 guest_systems: tuple[str, ...]):
+def build_parser(prog: str, provider: type[Provider]):
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Private Coder cloud workers with bounded leases and automatic stale cleanup. Default timeout: 300s.",
     )
-    parser.add_argument("--provider", choices=("aws", "oci"), default=default_provider,
-                        help="Cloud backend (default: " + default_provider + ")")
+    parser.add_argument("--provider", choices=tuple(PROVIDERS), default=provider.name,
+                        help=f"Cloud backend (default: {provider.name})")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("setup")
     sub.add_parser("publish-template")
@@ -1100,7 +1086,7 @@ def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ..
     images_cmd.add_argument("--json", action="store_true")
     bake_cmd = sub.add_parser("bake-image")
     bake_cmd.add_argument("--spec", required=True, help="Path to image spec JSON (e.g. .coder-images/unity.json)")
-    bake_cmd.add_argument("--instance-type", choices=list(instance_types), help="Temporary builder size")
+    bake_cmd.add_argument("--instance-type", choices=list(provider.instance_types), help="Temporary builder size")
     bake_cmd.add_argument("--timeout", type=int, default=2400, help="Max bake setup seconds (default 2400)")
     bake_cmd.add_argument("--force", action="store_true", help="Rebuild even if matching hash already exists")
     del_img_cmd = sub.add_parser("delete-image")
@@ -1133,11 +1119,11 @@ def build_parser(prog: str, default_provider: str, instance_types: tuple[str, ..
             command.add_argument("--timeout", type=int, default=300, help="Finite timeout in seconds; default 300")
         if action == "create":
             command.add_argument("--manifest")
-            command.add_argument("--os", choices=guest_systems,
+            command.add_argument("--os", choices=provider.guest_systems,
                                  help="Worker operating system (default: the image's, or linux)")
-            command.add_argument("--instance-type", choices=list(instance_types),
-                                 help=f"Machine size (default: {default_size}, or a larger one the system needs)")
-            command.add_argument("--disk-gb", type=int, default=None, help="Root disk size in GiB (AWS: 30-100, OCI: 50-100)")
+            command.add_argument("--instance-type", choices=list(provider.instance_types),
+                                 help=f"Machine size (default: {provider.default_instance_type}, or a larger one the system needs)")
+            command.add_argument("--disk-gb", type=int, default=None, help=f"Root disk size in GiB ({provider.min_disk_gb}-100)")
             command.add_argument("--image", help="Private baked image name or cloud ID (see images)")
             command.add_argument("--keep", action="store_true", help="Exempt from automatic stopped-workspace deletion")
         if action in ("create", "link"):
@@ -1177,9 +1163,9 @@ def main(default_provider: str = "aws", prog: str | None = None) -> int:
             selected_provider = cli[idx + 1]
         elif token.startswith("--provider="):
             selected_provider = token.split("=", 1)[1]
-    proto = AwsProvider if selected_provider == "aws" else OciProvider
-    parser = build_parser(prog or f"coder-{selected_provider}", selected_provider,
-                          proto.instance_types, proto.default_instance_type, proto.guest_systems)
+    if selected_provider not in PROVIDERS:
+        selected_provider = default_provider  # The parser rejects the unknown name.
+    parser = build_parser(prog or f"coder-{selected_provider}", PROVIDERS[selected_provider])
     separator = cli.index("--") if "--" in cli else len(cli)
     job_command = cli[separator + 1:]
     args = parser.parse_args(cli[:separator])
@@ -1221,8 +1207,7 @@ def main(default_provider: str = "aws", prog: str | None = None) -> int:
         return 0
 
     provider = make_provider(args.provider, settings, bootstrap=args.action in ("setup", "configure-auth"))
-    if isinstance(provider, OciProvider) and not provider.enabled and args.action not in OCI_CLEANUP_ACTIONS:
-        raise RuntimeError(oci_provider.DISABLED_MESSAGE)
+    provider.check_action(args.action)
     # Cloud-only or self-locking commands do not require local Coder or the global setup.lock.
     if args.action == "images":
         providers = configured_providers(settings) if args.all else [provider]
@@ -1233,13 +1218,9 @@ def main(default_provider: str = "aws", prog: str | None = None) -> int:
         print(f"Deleted private {provider.name.upper()} image {deleted['name']} ({deleted['id']})")
         return 0
     if args.action == "configure-auth":
-        if not isinstance(provider, AwsProvider):
-            raise RuntimeError("configure-auth applies to AWS only; OCI uses ~/.oci/config")
         provider.configure_auth()
         return 0
     if args.action == "teardown-network":
-        if not isinstance(provider, OciProvider):
-            raise RuntimeError("teardown-network applies to OCI only")
         provider.teardown_network()
         return 0
     if args.action == "list":

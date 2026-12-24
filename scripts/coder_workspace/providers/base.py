@@ -46,7 +46,7 @@ class Instance:
 
 
 class Provider:
-    """Interface implemented by AWS and OCI cloud backends."""
+    """Interface implemented by every cloud backend."""
     name: str
     template_name: str
     display_name: str
@@ -56,6 +56,21 @@ class Provider:
     filter_hint: str
     template_env_var: str
     guest_systems: tuple[str, ...] = ("linux",)
+    min_disk_gb: int = 30
+
+    @property
+    def configured(self) -> bool:
+        """Whether one-time setup has run, so reconcile and --all include this provider."""
+        return True
+
+    def check_action(self, action: str) -> None:
+        """Raise if the provider's settings forbid a CLI action."""
+
+    def configure_auth(self) -> None:
+        raise RuntimeError(f"configure-auth does not apply to {self.name.upper()}")
+
+    def teardown_network(self) -> None:
+        raise RuntimeError(f"{self.name.upper()} has no shared workspace network to tear down")
 
     def setup(self, *, bootstrap: bool = False) -> None:
         raise NotImplementedError
