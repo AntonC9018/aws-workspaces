@@ -115,10 +115,13 @@ class WindowsGuestTests(unittest.TestCase):
 class WindowsProvisioningTests(unittest.TestCase):
     def create(self, **kwargs):
         with tempfile.TemporaryDirectory() as directory, patch.object(controller, "STATE", Path(directory)), \
-                patch.object(controller.subprocess, "Popen") as popen:
-            popen.return_value.returncode = 0
+                patch.object(controller, "api", side_effect=[
+                    {"id": "template-1"}, {"latest_build": {"id": "build-1"}},
+                    {"job": {"status": "succeeded"}}, [{"output": "done"}],
+                ]) as api:
             controller.create_workspace(disk_gb=50, **kwargs)
-        return popen.call_args.args[0]
+        payload = api.call_args_list[1].args[1]
+        return {item["name"]: item["value"] for item in payload["rich_parameter_values"]}
 
     def test_create_pins_the_newest_amazon_image(self):
         ec2 = Mock()
@@ -127,20 +130,18 @@ class WindowsProvisioningTests(unittest.TestCase):
             {"ImageId": "ami-new", "CreationDate": "2026-12-09T00:00:00Z"},
         ]}
         provider = aws(ec2)
-        command = self.create(provider=provider, name="win", guest_os="windows", instance_type="m7i-flex.large")
-        self.assertIn("os=windows", command)
-        self.assertIn("image_id=ami-new", command)
+        parameters = self.create(provider=provider, name="win", guest_os="windows", instance_type="m7i-flex.large")
+        self.assertEqual(parameters["os"], "windows")
+        self.assertEqual(parameters["image_id"], "ami-new")
         self.assertEqual(ec2.describe_images.call_args.kwargs["Owners"], ["amazon"])
 
-    def test_create_sets_every_template_parameter_so_coder_never_prompts(self):
+    def test_create_sets_every_template_parameter_so_coder_accepts_the_build(self):
         with tempfile.TemporaryDirectory() as directory:
             oci = OciProvider(load_settings(Path("/nonexistent/config.json")), state_dir=Path(directory), clients={})
             for provider, template in ((aws(), "coder-aws"), (oci, "coder-oci")):
                 with self.subTest(provider=provider.name):
-                    command = self.create(provider=provider, name="lin", guest_os="linux",
-                                          instance_type=provider.default_instance_type)
-                    passed = {command[index + 1].partition("=")[0]
-                              for index, item in enumerate(command) if item == "--parameter"}
+                    passed = set(self.create(provider=provider, name="lin", guest_os="linux",
+                                             instance_type=provider.default_instance_type))
                     source = (ROOT / "templates" / template / "main.tf").read_text()
                     declared = set(re.findall(r'^data "coder_parameter" "(\w+)"', source, re.MULTILINE))
                     self.assertEqual(passed, declared)

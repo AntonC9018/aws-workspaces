@@ -147,17 +147,19 @@ class AwsProvider(Provider):
 
     def _create_session(self, *, bootstrap: bool = False):
         import boto3
+        if AUTH_FILE.exists() and not bootstrap:
+            import botocore.session
+            # Starting the AWS CLI to read this file would cost more CPU than most commands.
+            core = botocore.session.Session(profile="coder-workspaces")
+            core.set_config_variable("config_file", os.devnull)
+            core.set_config_variable("credentials_file", str(AUTH_FILE))
+            return boto3.Session(region_name=self.region, botocore_session=core)
         environment = os.environ.copy()
         environment.pop("AWS_PROFILE", None)
         environment.pop("AWS_CONFIG_FILE", None)
-        profile = "default"
-        if AUTH_FILE.exists() and not bootstrap:
-            environment["AWS_SHARED_CREDENTIALS_FILE"] = str(AUTH_FILE)
-            environment["AWS_CONFIG_FILE"] = "/dev/null"
-            profile = "coder-workspaces"
         credentials = json.loads(_run(
             ["aws", "--region", self.region, "configure", "export-credentials",
-             "--profile", profile, "--format", "process"],
+             "--profile", "default", "--format", "process"],
             env=environment, capture_output=True).stdout)
         return boto3.Session(
             region_name=self.region,

@@ -7,7 +7,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
-from coder_workspace.guests.base import Guest, UNITY_FILE_STORE_ENV, run
+from coder_workspace.guests.base import BRIDGE_PORT, Guest, UNITY_FILE_STORE_ENV, run
 
 BOOT_LEASE_UNIT = (
     "[Unit]\n"
@@ -29,6 +29,13 @@ CLOUD_INIT_READY_PROBE = (
     "|| (command -v cloud-init >/dev/null && cloud-init status 2>/dev/null "
     "| grep -Eq 'status: (done|error|degraded|disabled)')"
 )
+RELEASE_PORT = r'''
+import os, re, signal, subprocess, sys
+listeners = subprocess.run(["ss", "-Hltnp", f"sport = :{sys.argv[1]}"],
+                           check=True, capture_output=True, text=True).stdout
+for pid in set(re.findall(r'"sshd[^"]*",pid=(\d+)', listeners)):
+    os.kill(int(pid), signal.SIGTERM)
+'''
 INSTALL_HELPERS = r'''
 import json, os, pathlib, sys
 payload = json.load(sys.stdin)
@@ -168,6 +175,9 @@ class LinuxGuest(Guest):
 
     def has_directory(self, path: str) -> bool:
         return self._shell_succeeds("test -d " + shlex.quote(path))
+
+    def release_bridge_port(self) -> None:
+        self.remote(["sudo", *self.python_command(RELEASE_PORT, str(BRIDGE_PORT))])
 
     def helper(self, name: str) -> list[str]:
         return ["/usr/local/bin/" + name]

@@ -9,6 +9,8 @@ from coder_workspace.providers.base import Instance
 
 UNITY_FILE_STORE_ENV = ("UNITY_INSECURE_STORAGE=1", "UNITY_NO_AUTH_BROKER=1")
 BOOT_LEASE_SECONDS = 600
+# Workers reach the controller's Coder server through this forwarded port.
+BRIDGE_PORT = 7080
 
 
 def run(args, **kwargs):
@@ -94,6 +96,10 @@ class Guest:
             "base.mkdir(parents=True, exist_ok=True); "
             "print(pathlib.Path(tempfile.mkdtemp(prefix='input-', dir=base)).as_posix())",
             self.transfers_dir, capture_output=True).stdout.strip()
+
+    def release_bridge_port(self) -> None:
+        """End SSH sessions that still hold the bridge's forwarded port."""
+        raise NotImplementedError
 
     # Installed helpers
 

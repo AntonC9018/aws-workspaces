@@ -26,6 +26,7 @@ import uuid
 from coder_workspace import images as image_specs
 from coder_workspace import unity
 from coder_workspace.guests import GUESTS, Guest
+from coder_workspace.guests.base import BRIDGE_PORT
 from coder_workspace.providers import AwsProvider, Instance, OciProvider, Provider
 from coder_workspace.providers import oci as oci_provider
 from coder_workspace.settings import load as load_settings
@@ -33,6 +34,7 @@ from coder_workspace.settings import load as load_settings
 STATE = Path.home() / ".local/state/coder-workspaces"
 CONFIG = Path.home() / ".config/coderv2"
 GC_INTERVAL_SECONDS = 300
+BUILD_TIMEOUT_SECONDS = 420
 # Read-only and teardown actions stay available for a disabled OCI provider so leftovers can be removed.
 OCI_CLEANUP_ACTIONS = frozenset({"list", "status", "links", "stop", "keep", "delete", "gc",
                                  "images", "delete-image", "teardown-network"})
@@ -133,15 +135,25 @@ def transition(name: str, action: str, parameters: dict | None = None) -> None:
     payload = {"transition": action, "template_version_id": template["active_version_id"]}
     if parameters is not None:
         payload["rich_parameter_values"] = [{"name": k, "value": v} for k, v in parameters.items()]
-    build = api("workspaces/" + workspace["id"] + "/builds", payload)
-    for _ in range(180):
-        build = api("workspacebuilds/" + build["id"])
-        if build["job"]["status"] == "succeeded":
+    wait_for_build(api("workspaces/" + workspace["id"] + "/builds", payload), action)
+
+
+def wait_for_build(build: dict, action: str) -> None:
+    deadline = time.monotonic() + BUILD_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        job = api("workspacebuilds/" + build["id"])["job"]
+        if job["status"] == "succeeded":
             return
-        if build["job"]["status"] in ("failed", "canceled"):
-            raise RuntimeError(f"Coder {action} failed: {build['job'].get('error', 'inspect dashboard build logs')}")
+        if job["status"] in ("failed", "canceled"):
+            raise RuntimeError(f"Coder {action} failed: {job.get('error') or 'inspect dashboard build logs'}")
         time.sleep(2)
-    raise RuntimeError(f"Coder {action} did not finish within six minutes; inspect dashboard")
+    raise RuntimeError(f"Coder {action} did not finish within {BUILD_TIMEOUT_SECONDS} seconds; inspect dashboard")
+
+
+def save_build_log(build: dict, path: Path) -> list[str]:
+    lines = [entry["output"] for entry in api("workspacebuilds/" + build["id"] + "/logs") if entry["output"]]
+    path.write_text("\n".join(lines) + "\n")
+    return lines
 
 
 def upgrade(provider: Provider, name: str) -> None:
@@ -328,7 +340,7 @@ def start_bridge(machine: Instance) -> None:
          "--description", f"Coder bridge {machine.id} {machine.public_ip}",
          "--property", "Restart=on-failure", "--property", "RestartSec=5",
          *guest.ssh_options, "-NT", "-o", "ExitOnForwardFailure=yes", "-R",
-         "127.0.0.1:7080:127.0.0.1:7080", guest.ssh_target])
+         f"127.0.0.1:{BRIDGE_PORT}:127.0.0.1:{BRIDGE_PORT}", guest.ssh_target])
 
 
 def reconnect_bridge(provider: Provider, machine: Instance) -> None:
@@ -336,6 +348,9 @@ def reconnect_bridge(provider: Provider, machine: Instance) -> None:
     ip_updated = ensure_controller_ssh(provider, machine)
     state = bridge_state({"instance": machine.id})
     if state in ("active", "activating") and not ip_updated and bridge_matches_ip(machine):
+        if state == "activating":
+            # A session orphaned by a controller reboot keeps the port, so every restart would fail.
+            guest_for(machine).release_bridge_port()
         return
     start_bridge(machine)
 
@@ -520,15 +535,6 @@ def list_images_cmd(providers: list[Provider], *, as_json: bool = False) -> None
               f"{row.get('state', 'available'):12} {row['hash'][:10]:10} {row['id']}")
 
 
-def _reap_process(process: subprocess.Popen) -> None:
-    process.terminate()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-
-
 def minimum_disk_gb(provider: Provider, guest_type: type[Guest]) -> int:
     return max(50 if provider.name == "oci" else 30, guest_type.min_disk_gb)
 
@@ -553,24 +559,27 @@ def create_workspace(provider: Provider, name: str, *, guest_os: str, instance_t
         "keep_workspace": "true" if keep else "false",
         **(origin or {"t3_thread_id": "", "t3_thread_url": ""}),
         # Templates for a single operating system have no such parameter. The others need it even for
-        # the default system, because Coder prompts for every omitted parameter.
+        # the default system, so the choice is recorded explicitly.
         **({"os": guest_os} if len(provider.guest_systems) > 1 else {}),
     }
-    command = ["coder", "create", name, "--template", provider.template_name, "--yes",
-               "--automatic-updates", "always"]
-    for key, value in parameters.items():
-        command.extend(["--parameter", f"{key}={value}"])
+    # The API builds directly. "coder create" first plans the whole template just to print a preview.
+    template = api("organizations/default/templates/" + provider.template_name)
+    try:
+        build = api("users/me/workspaces", {
+            "name": name,
+            "template_id": template["id"],
+            "automatic_updates": "always",
+            "rich_parameter_values": [{"name": key, "value": value} for key, value in parameters.items()],
+        })["latest_build"]
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"Coder rejected workspace {name}: {error.read().decode(errors='replace')}") from error
     log = STATE / (name + "-build.log")
-    with log.open("w") as output:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-        try:
-            process.wait(timeout=420)
-        except subprocess.TimeoutExpired:
-            _reap_process(process)
-            raise RuntimeError(f"Coder build timed out; see {log}")
-    if process.returncode:
-        tail = "\n".join(log.read_text(errors="replace").splitlines()[-20:])
-        raise RuntimeError(f"Coder build failed; see {log}\n{tail}")
+    try:
+        wait_for_build(build, "create")
+    except RuntimeError as error:
+        tail = "\n".join(save_build_log(build, log)[-20:])
+        raise RuntimeError(f"{error}; see {log}\n{tail}") from error
+    save_build_log(build, log)
 
 
 def bake_image(provider: Provider, settings: dict, *, spec_path: str,

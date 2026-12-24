@@ -1,13 +1,10 @@
 import datetime as dt
 import importlib.util
 from pathlib import Path
-import sys
-import types
 import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.modules.setdefault("boto3", types.ModuleType("boto3"))
 spec = importlib.util.spec_from_file_location("guard", ROOT / "assets/coder/stop_guard.py")
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)

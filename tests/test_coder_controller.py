@@ -310,8 +310,10 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller, "bridge_state", return_value="activating"), \
                 patch.object(controller, "bridge_target_ip", return_value="203.0.113.10"), \
                 patch.object(controller, "start_bridge") as start_mock, \
+                patch.object(LinuxGuest, "release_bridge_port") as release_mock, \
                 patch.object(controller, "renew") as renew_mock:
             controller.reconnect_bridge(prov, machine)
+        release_mock.assert_called_once_with()
         start_mock.assert_not_called()
         renew_mock.assert_not_called()
         # Stale target IP in existing bridge must force a restart even while activating/active.
@@ -329,6 +331,28 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller, "start_bridge") as start_mock:
             controller.reconnect_bridge(prov, machine)
         start_mock.assert_called_once_with(machine)
+
+    def test_failed_create_reports_the_build_log(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(controller, "STATE", Path(directory)), \
+                patch.object(controller, "api", side_effect=[
+                    {"id": "template-1"}, {"latest_build": {"id": "build-1"}},
+                    {"job": {"status": "failed", "error": "terraform apply: exit status 1"}},
+                    [{"output": "VcpuLimitExceeded"}],
+                ]):
+            with self.assertRaisesRegex(RuntimeError, "(?s)exit status 1.*VcpuLimitExceeded"):
+                controller.create_workspace(controller.make_provider("aws", self.settings), "smoke",
+                                            guest_os="linux", instance_type="t3.small", disk_gb=30)
+
+    def test_static_controller_key_is_read_without_starting_the_aws_cli(self):
+        from coder_workspace.providers import aws as aws_provider
+        with tempfile.TemporaryDirectory() as directory:
+            auth = Path(directory) / "credentials"
+            auth.write_text("[coder-workspaces]\naws_access_key_id = id\naws_secret_access_key = secret\n")
+            with patch.object(aws_provider, "AUTH_FILE", auth), patch.object(aws_provider, "_run") as cli:
+                credentials = aws_provider.AwsProvider(self.settings).session.get_credentials()
+        cli.assert_not_called()
+        self.assertEqual((credentials.access_key, credentials.secret_key), ("id", "secret"))
 
     def test_bridge_state_and_target_ip_parse_systemctl_output(self):
         with patch.object(controller.subprocess, "run", return_value=Mock(returncode=0, stdout="active\n")):

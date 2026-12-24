@@ -9,7 +9,7 @@ import re
 import subprocess
 import tarfile
 
-from coder_workspace.guests.base import Guest, UNITY_FILE_STORE_ENV
+from coder_workspace.guests.base import BRIDGE_PORT, Guest, UNITY_FILE_STORE_ENV
 from coder_workspace.providers.base import Instance
 
 ROOT = "C:/coder"
@@ -174,6 +174,12 @@ class WindowsGuest(Guest):
 
     def has_directory(self, path: str) -> bool:
         return self._python_succeeds("import os, sys; sys.exit(not os.path.isdir(sys.argv[1]))", path)
+
+    def release_bridge_port(self) -> None:
+        self._powershell(
+            f"Get-NetTCPConnection -LocalPort {BRIDGE_PORT} -State Listen -ErrorAction SilentlyContinue | "
+            "ForEach-Object { Get-Process -Id $_.OwningProcess } | Where-Object Name -like 'sshd*' | "
+            "Stop-Process -Force")
 
     def _helper_path(self, name: str) -> str:
         return f"{ROOT}/bin/" + {target: filename for filename, target in self.helpers}[name]
